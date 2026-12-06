@@ -1,0 +1,122 @@
+
+# ==========================================
+# CONTROLLER SECTION
+# ==========================================
+
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: candlesticks-backend
+  namespace: candlesticks-dev
+
+spec:
+  replicas: 1
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+
+  selector:
+    matchLabels:
+      app: candlesticks-backend
+
+  # ========================================
+  # POD SECTION
+  # ========================================
+
+  template:
+    metadata:
+      labels:
+        app: candlesticks-backend
+
+    spec:
+      automountServiceAccountToken: false
+
+      # ====================================
+      # CONTAINER SECTION
+      # ====================================
+
+      containers:
+        - name: backend
+
+          image: candlesticksdev551acr.azurecr.io/candlesticks-python:ebd4910780ced40c1e04c6cf9e4d0931843b2582
+
+          workingDir: /app/backend
+
+          ports:
+            - containerPort: 8000
+
+          # Load non-sensitive configuration
+          envFrom:
+            - configMapRef:
+                name: candlesticks-config
+
+          # Container startup configuration
+          command:
+            - /bin/sh
+            - -ec
+
+          args:
+            - |
+              export PGPASSWORD="$(cat /mnt/secrets-store/postgres-password)"
+              export DB_PASSWORD="$PGPASSWORD"
+
+              REDIS_PASSWORD="$(cat /mnt/secrets-store/redis-password)"
+
+              export REDIS_URL="redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/0"
+
+              export SECRET_KEY="$(cat /mnt/secrets-store/flask-secret-key)"
+
+              export UPSTOX_CLIENT_ID="$(cat /mnt/secrets-store/upstox-client-id)"
+              export UPSTOX_CLIENT_SECRET="$(cat /mnt/secrets-store/upstox-client-secret)"
+
+              export GOOGLE_CLIENT_ID="$(cat /mnt/secrets-store/google-client-id)"
+              export GOOGLE_CLIENT_SECRET="$(cat /mnt/secrets-store/google-client-secret)"
+
+              unset REDIS_PASSWORD
+
+              exec gunicorn \
+                --workers 1 \
+                --timeout "$GUNICORN_TIMEOUT" \
+                --bind 0.0.0.0:8000 \
+                --access-logfile - \
+                --error-logfile - \
+                app:app
+
+          # Container-level volume mounts
+          volumeMounts:
+            - name: keyvault-secrets
+              mountPath: /mnt/secrets-store
+              readOnly: true
+
+          readinessProbe:
+            tcpSocket:
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+              ephemeral-storage: "64Mi"
+
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+              ephemeral-storage: "1Gi"
+
+      # ====================================
+      # POD-LEVEL VOLUME SECTION
+      # ====================================
+
+      volumes:
+        - name: keyvault-secrets
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+
+            volumeAttributes:
+              secretProviderClass: backend-keyvault

@@ -39,19 +39,24 @@
 # ================================================================
 
 import time
+import json
 import traceback
+from psycopg2.errors import QueryCanceled, LockNotAvailable
+from requests.exceptions import Timeout as UpstreamTimeout
+from services.indicator_budget import IndicatorBudget, IndicatorTimeout
 from datetime import datetime, date, time as dtime, timezone
 from dateutil.relativedelta import relativedelta
 
 import numpy as np
 import pandas as pd
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, current_app
 from psycopg2.extras import execute_values, execute_batch
 
 from config import UPSTOX_V3_BASE, safe_requests
 from db import get_db_conn
 from services.token_service import get_valid_token
 from services.indicator_service import (
+    validate_ohlcv,
     calculate_ema as _ema,
     calculate_sma as _sma,
     calculate_rsi as _rsi,
@@ -103,6 +108,9 @@ def _vwap_intraday(h: np.ndarray, l: np.ndarray, c: np.ndarray,
     Operates on numpy arrays â€” no groupby, no intermediate DataFrames.
     Uses np.unique + np.searchsorted to vectorise per-day cumsum.
     """
+    validate_ohlcv(pd.DataFrame({"open": c, "high": h, "low": l, "close": c, "volume": v}))
+    if len(date_int) != len(c) or pd.isna(date_int).any() or np.any(np.diff(date_int) < 0):
+        raise ValueError("VWAP requires ordered session identifiers")
     typical = (h + l + c) / 3.0
     tv      = typical * v
     out     = np.empty(len(c), dtype=np.float64)
@@ -114,51 +122,71 @@ def _vwap_intraday(h: np.ndarray, l: np.ndarray, c: np.ndarray,
     for s, e in zip(first_idx, last_idx):
         cum_tv     = np.cumsum(tv[s:e])
         cum_v      = np.cumsum(v[s:e])
-        out[s:e]   = np.where(cum_v > 0, cum_tv / cum_v, np.nan)
+        out[s:e] = np.nan
+        np.divide(cum_tv, cum_v, out=out[s:e], where=cum_v > 0)
+    if np.isinf(out).any():
+        raise ValueError("VWAP arithmetic overflow")
 
     return out
 
 
-def _orb(h: np.ndarray, l: np.ndarray,
-         ts_ist: pd.Series,
-         orb_start: dtime = dtime(9, 15),
-         orb_end:   dtime = dtime(9, 30),
-         ) -> tuple[np.ndarray, np.ndarray]:
+def _orb(h, l, ts_ist, orb_start=dtime(9, 15), orb_end=dtime(9, 30), tf_min=5):
+    """Final range at the last constituent bar's close; NaN until complete.
+
+    Resolution is explicit (legacy helper default: 5m), never inferred from
+    future timestamps. Missing or off-grid opening bars invalidate that session.
     """
-    Opening Range Breakout high and low â€” FIXED CLOCK WINDOW.
-
-    Uses actual IST timestamps (09:15â€“09:30 inclusive) regardless
-    of timeframe. This is the industry-standard definition:
-      - 1m : bars at 09:15, 09:16, â€¦, 09:29, 09:30 (16 bars)
-      - 3m : bars at 09:15, 09:18, 09:21, 09:24, 09:27, 09:30
-      - 5m : bars at 09:15, 09:20, 09:25, 09:30
-      - 15m: bars at 09:15, 09:30
-
-    Bar-count derivation (old: `5 // tf_min - 1`) drifts on
-    irregular timestamps â€” one missing tick shifts every subsequent
-    ORB bar. Clock-based is immune to timestamp irregularities.
-
-    Vectorised:
-      1. Extract IST time component (no Python loop)
-      2. Mask bars outside ORB window to NaN
-      3. Forward-fill per-day (ffill is C-level)
-    """
-    t_arr  = ts_ist.dt.time.to_numpy()   # array of datetime.time objects
-    in_orb = np.array([orb_start <= t <= orb_end for t in t_arr])
-
-    orb_h = np.where(in_orb, h, np.nan)
-    orb_l = np.where(in_orb, l, np.nan)
-
-    # Forward-fill: each new ORB value written at 09:15 each day
-    # overwrites the previous day's carry-forward naturally because
-    # bar_of_day resets â€” the NaN gap between days is filled from
-    # the new day's 09:15 bar forward.
-    orb_h = pd.Series(orb_h).ffill().to_numpy()
-    orb_l = pd.Series(orb_l).ffill().to_numpy()
-    return orb_h, orb_l
+    high, low = np.full(len(h), np.nan), np.full(len(l), np.nan)
+    if len(h) != len(l) or len(h) != len(ts_ist) or np.any(np.asarray(h) < np.asarray(l)):
+        raise ValueError("Invalid opening-range observations")
+    if tf_min not in (1, 3, 5, 15):
+        return high, low
+    ts = pd.to_datetime(ts_ist)
+    if ts.dt.tz is None or ts.isna().any() or ts.duplicated().any() or not ts.is_monotonic_increasing:
+        raise ValueError("ORB requires unique ordered timezone-aware timestamps")
+    ts = ts.dt.tz_convert("Asia/Kolkata")
+    for day in ts.dt.normalize().unique():
+        start = day + pd.Timedelta(hours=orb_start.hour, minutes=orb_start.minute)
+        end = day + pd.Timedelta(hours=orb_end.hour, minutes=orb_end.minute)
+        expected = pd.date_range(start, end, freq=f"{tf_min}min", inclusive="left")
+        mask = (ts >= start) & (ts < end)
+        indices = np.flatnonzero(mask)
+        if list(ts[mask]) != list(expected):
+            continue
+        if not np.isfinite(np.r_[np.asarray(h)[indices], np.asarray(l)[indices]]).all():
+            continue
+        # Accumulation uses only opening observations; publication starts at 09:30 close.
+        final_h = np.maximum.accumulate(np.asarray(h)[indices])[-1]
+        final_l = np.minimum.accumulate(np.asarray(l)[indices])[-1]
+        ready = (ts.dt.normalize() == day) & (ts >= expected[-1])
+        high[ready], low[ready] = final_h, final_l
+    return high, low
 
 
-# â”€â”€ Shared: upsert SQL â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+def _validated_completed_frame(df, tf_min=None):
+    """Reject invalid input before any indicator write; omit bars still forming."""
+    validate_ohlcv(df)
+    ts = pd.to_datetime(df["ts"], errors="coerce", utc=True)
+    if ts.isna().any() or ts.duplicated().any():
+        raise ValueError("Candle timestamps must be valid and unique")
+    ts = ts.dt.tz_convert("Asia/Kolkata")
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    close = (ts + pd.Timedelta(minutes=tf_min)) if tf_min else ts.dt.normalize() + pd.Timedelta(hours=15, minutes=30)
+    if tf_min:
+        close = close.where(close <= ts.dt.normalize() + pd.Timedelta(hours=15, minutes=30), ts.dt.normalize() + pd.Timedelta(hours=15, minutes=30))
+    result = df.loc[close <= now].copy()
+    result["ts"] = ts[close <= now]
+    return result.sort_values("ts").reset_index(drop=True)
+
+
+def _volume_ratio(v, baseline):
+    if not np.isfinite(v).all() or np.any(np.asarray(v) < 0):
+        raise ValueError("Volume must be finite and nonnegative")
+    out = np.full(len(v), np.nan)
+    np.divide(v, baseline, out=out, where=np.isfinite(baseline) & (baseline > 0))
+    return np.log1p(out)
+
+
 _UPSERT_SQL = """
     INSERT INTO indicators (
         symbol,exchange,timeframe,ts,open,high,low,close,volume,
@@ -172,6 +200,19 @@ _UPSERT_SQL = """
     ) VALUES %s
     ON CONFLICT(symbol,exchange,timeframe,ts)
     DO UPDATE SET
+        open=EXCLUDED.open,
+        high=EXCLUDED.high,
+        low=EXCLUDED.low,
+        close=EXCLUDED.close,
+        volume=EXCLUDED.volume,
+        true_range=EXCLUDED.true_range,
+        volume_sma_20=EXCLUDED.volume_sma_20,
+        volume_sma_200=EXCLUDED.volume_sma_200,
+        obv=EXCLUDED.obv,
+        orb_high=EXCLUDED.orb_high,
+        orb_low=EXCLUDED.orb_low,
+        orb_breakout=EXCLUDED.orb_breakout,
+        orb_breakdown=EXCLUDED.orb_breakdown,
         ema_9=EXCLUDED.ema_9, ema_21=EXCLUDED.ema_21,
         ema_50=EXCLUDED.ema_50, ema_200=EXCLUDED.ema_200,
         rsi_14=EXCLUDED.rsi_14, macd=EXCLUDED.macd,
@@ -192,7 +233,7 @@ def _nan_to_none(arr: np.ndarray) -> list:
     """Vectorized conversion of numpy float array to Python list with NaN -> None for psycopg2."""
     arr_f = np.asarray(arr, dtype=float)
     obj_arr = arr_f.astype(object)
-    obj_arr[np.isnan(arr_f)] = None
+    obj_arr[~np.isfinite(arr_f)] = None
     return obj_arr.tolist()
 
 
@@ -234,10 +275,13 @@ def _build_rows(symbol, exchange, timeframe, ts_list,
     _bm   = f(bb_mid); _bu = f(bb_up);  _bl  = f(bb_lo); _tr  = f(tr)
     _v20  = f(vsma20); _v200= f(vsma200); _vr = f(vratio); _obv = f(obv)
     _oh   = f(orb_h); _ol  = f(orb_l)
+    _strengths = f(strengths)
 
     # Boolean arrays â€” True/False
-    _brk  = [bool(x) for x in orb_brk]
-    _brd  = [bool(x) for x in orb_brd]
+    # Existing consumers require boolean event predicates. False means no
+    # confirmed breakout; NULL range bounds remain the availability authority.
+    _brk = [bool(x) and np.isfinite(orb_h[i]) for i, x in enumerate(orb_brk)]
+    _brd = [bool(x) and np.isfinite(orb_l[i]) for i, x in enumerate(orb_brd)]
 
 
     rows = []
@@ -251,7 +295,7 @@ def _build_rows(symbol, exchange, timeframe, ts_list,
             _bm[i], _bu[i], _bl[i], _tr[i],
             _v20[i], _v200[i], _vr[i], _obv[i],
             _oh[i], _ol[i], _brk[i], _brd[i],
-            signals[i], float(strengths[i]), st_sig_str[i],
+            signals[i], _strengths[i], st_sig_str[i],
             now, now,
         ))
     return rows
@@ -286,9 +330,8 @@ def _intraday_aligned_cutoff_ist(years: int = INTRADAY_ALIGN_YEARS_DEFAULT) -> p
 
 def _slice_from_ist_open(df: pd.DataFrame, *arrays, cutoff_ist: pd.Timestamp):
     """
-    Slice dataframe and arrays starting strictly from the first 09:15 AM IST bar
-    on or after cutoff_ist. If cutoff falls mid-session, advances to 09:15 AM IST
-    of the next trading day.
+    Slice from the first observation at/after the fixed cutoff.
+    Missing opening bars never defer the boundary to a future session.
     """
     if df.empty:
         return df.copy(), tuple(np.asarray(a) for a in arrays)
@@ -298,24 +341,9 @@ def _slice_from_ist_open(df: pd.DataFrame, *arrays, cutoff_ist: pd.Timestamp):
         ts = ts.dt.tz_localize("UTC")
     ts_ist = ts.dt.tz_convert("Asia/Kolkata")
     ge_cutoff = ts_ist >= cutoff_ist
-    is_open_915 = (ts_ist.dt.hour == 9) & (ts_ist.dt.minute == 15)
-
-    open_candidates = np.flatnonzero((ge_cutoff & is_open_915).to_numpy())
-    if len(open_candidates) > 0:
-        start_idx = int(open_candidates[0])
-    else:
-        # Fallback: search for any 09:15 bar after cutoff_ist in the dataset
-        all_915 = np.flatnonzero(is_open_915.to_numpy())
-        after_cutoff_915 = [i for i in all_915 if ts_ist.iloc[i] >= cutoff_ist]
-        if len(after_cutoff_915) > 0:
-            start_idx = int(after_cutoff_915[0])
-        else:
-            fallback_candidates = np.flatnonzero(ge_cutoff.to_numpy())
-            if len(fallback_candidates) == 0:
-                empty_df = df.iloc[0:0].copy().reset_index(drop=True)
-                empty_arrays = tuple(np.asarray(a)[0:0] for a in arrays)
-                return empty_df, empty_arrays
-            start_idx = int(fallback_candidates[0])
+    # Dataset-independent boundary: a later session cannot erase an earlier prefix.
+    candidates = np.flatnonzero(ge_cutoff.to_numpy())
+    start_idx = int(candidates[0]) if len(candidates) else len(df)
 
     keep = slice(start_idx, None)
     df_out = df.iloc[keep].copy().reset_index(drop=True)
@@ -352,20 +380,13 @@ def _normalize_intraday_timeframe(timeframe: str) -> str:
 
 def _first_idx_on_or_after_ist_open(ts_ist: pd.Series, cutoff_ist: pd.Timestamp) -> int | None:
     """
-    Return first index at/after cutoff, preferring a 09:15 IST bar.
-    Falls back to the first bar at/after cutoff when 09:15 is absent.
+    Return first index at/after cutoff, independently of future session opens.
     """
     if ts_ist is None or len(ts_ist) == 0:
         return None
 
     ts = pd.to_datetime(ts_ist, errors="coerce")
     ge_cutoff = ts >= cutoff_ist
-    is_open_915 = (ts.dt.hour == 9) & (ts.dt.minute == 15)
-
-    open_candidates = np.flatnonzero((ge_cutoff & is_open_915).to_numpy())
-    if len(open_candidates) > 0:
-        return int(open_candidates[0])
-
     fallback_candidates = np.flatnonzero(ge_cutoff.to_numpy())
     if len(fallback_candidates) == 0:
         return None
@@ -403,11 +424,12 @@ def _stabilized_cutoff_ist(
     return pd.Timestamp(ts_ist.iloc[re_aligned_idx])
 
 
-def _load_intraday_ts_ist(symbol: str, exchange: str, timeframe: str) -> pd.Series:
+def _load_intraday_ts_ist(symbol: str, exchange: str, timeframe: str, budget=None) -> pd.Series:
     """
     Load sorted intraday timestamps for one symbol/exchange/timeframe in IST.
     """
-    with get_db_conn() as conn:
+    budget = budget or IndicatorBudget()
+    with budget.connection(get_db_conn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -474,11 +496,13 @@ def _fetch_and_store_intraday_padding(
     instrument_key: str,
     start_date: date,
     end_date: date,
+    budget=None,
 ):
     """
     Fetch historical intraday candles from Upstox and upsert into intraday_candles.
     Returns (inserted_rows, received_rows).
     """
+    budget = budget or IndicatorBudget()
     if start_date > end_date:
         return 0, 0
 
@@ -511,7 +535,8 @@ def _fetch_and_store_intraday_padding(
     total_received = 0
     for cf, ct in chunks:
         url = f"{UPSTOX_V3_BASE}/historical-candle/{instrument_key}/minutes/{api_tf}/{ct}/{cf}"
-        r = safe_requests.get(url, headers=headers, timeout=30)
+        r = safe_requests.get(url, headers=headers, timeout=min(30, budget.remaining_ms() / 1000))
+        budget.remaining_ms()
         if r.status_code != 200:
             raise ValueError(f"Upstox padding fetch failed ({r.status_code}): {r.text}")
 
@@ -527,7 +552,7 @@ def _fetch_and_store_intraday_padding(
             except Exception:
                 continue
         if rows:
-            with get_db_conn() as conn:
+            with budget.connection(get_db_conn) as conn:
                 with conn.cursor() as cur_db:
                     execute_batch(
                         cur_db,
@@ -613,7 +638,7 @@ def api_indicators_daily():
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df["ts"] = pd.to_datetime(df["ts"], errors="coerce")
-        df = df.dropna(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+        df = _validated_completed_frame(df)
         if df.empty:
             return jsonify({"error": "No valid candle timestamps found"}), 404
 
@@ -701,14 +726,12 @@ def api_indicators_daily():
         # features in tree models. log1p(ratio) compresses this to ~2.4
         # while preserving direction and relative magnitude.
         # log1p used (not log) so ratio=0 maps to 0 not -inf.
-        vratio  = np.where(vsma20 > 0,
-                           np.log1p(v / np.where(vsma20 > 0, vsma20, 1.0)),
-                           0.0)
+        vratio  = _volume_ratio(v, vsma20)
 
         # signal and signal_strength are NOT computed here.
         # They are always stored as NULL (see _build_rows).
         # Trading decisions belong in strategy.py, not here.
-        st_sig_str = np.where(c > st_val, "UP", "DOWN")
+        st_sig_str = np.where(st_sig == 1, "UP", "DOWN")
 
         # Stage 2 trim: remove warmup bars from output and align by shared date.
         df, (
@@ -747,7 +770,7 @@ def api_indicators_daily():
         )
 
         # â”€â”€ Build rows (vectorised) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        ts_list = [pd.Timestamp(t).to_pydatetime() for t in df["ts"].values]
+        ts_list = [pd.Timestamp(t).to_pydatetime() for t in df["ts"]]
         now     = datetime.now(timezone.utc)
 
         rows = _build_rows(
@@ -791,6 +814,8 @@ def api_indicators_daily():
             "to_date": last_date
         })
 
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "INVALID_INDICATOR_INPUT"}), 422
     except Exception:
         traceback.print_exc()
         return jsonify({"error": traceback.format_exc()}), 500
@@ -800,7 +825,10 @@ def api_indicators_daily():
 @indicators_bp.route("/api/indicators/intraday", methods=["GET"])
 def api_indicators_intraday():
     t_start = time.perf_counter()
+    timings = {}
+    stage = "preparation"
     try:
+        budget = IndicatorBudget()
         symbol    = request.args.get("symbol",    "").upper().strip()
         timeframe = _normalize_intraday_timeframe(request.args.get("timeframe", ""))
         exchange  = request.args.get("exchange",  "NSE").upper().strip()
@@ -857,9 +885,10 @@ def api_indicators_intraday():
 
         # Check existing intraday candles start date if history_years is not explicitly requested
         if history_years is None:
-            with get_db_conn() as conn:
+            with budget.connection(get_db_conn) as conn:
                 with conn.cursor() as cur:
                     # Query earliest available timestamp across ALL timeframes for this symbol
+                    budget.configure_statement(cur)
                     cur.execute(
                         "SELECT MIN(timestamp) FROM intraday_candles WHERE symbol=%s AND exchange=%s",
                         (symbol, exchange)
@@ -906,8 +935,9 @@ def api_indicators_intraday():
         # DB Validation: Check if pre-computed indicators already exist in database
         force_recompute = (request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
         if not force_recompute:
-            with get_db_conn() as conn:
+            with budget.connection(get_db_conn) as conn:
                 with conn.cursor() as cur:
+                    budget.configure_statement(cur)
                     cur.execute(
                         """
                         SELECT COUNT(*)
@@ -920,6 +950,7 @@ def api_indicators_intraday():
                     row_count = cur.fetchone()
                     existing_ind_count = list(row_count.values())[0] if isinstance(row_count, dict) else row_count[0]
                     if existing_ind_count > 50:
+                        budget.configure_statement(cur)
                         cur.execute(
                             """
                             SELECT MIN(ts), MAX(ts)
@@ -949,8 +980,9 @@ def api_indicators_intraday():
                             })
 
         def _load_rows():
-            with get_db_conn() as conn:
+            with budget.connection(get_db_conn) as conn:
                 with conn.cursor() as cur:
+                    budget.configure_statement(cur)
                     cur.execute(
                         "SELECT timestamp, open, high, low, close, volume "
                         "FROM intraday_candles "
@@ -986,6 +1018,7 @@ def api_indicators_intraday():
                 instrument_key=instrument_key,
                 start_date=pad_from,
                 end_date=pad_to,
+                budget=budget,
             )
             _dbg(f"auto_pad_bootstrap_done received={received} inserted={inserted}")
             rows_raw = _load_rows()
@@ -998,7 +1031,7 @@ def api_indicators_intraday():
         df.rename(columns={"timestamp": "ts"}, inplace=True)
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        df = df.sort_values("ts").reset_index(drop=True)
+        df = _validated_completed_frame(df, tf_min)
         if debug_warmup and not df.empty:
             _dbg(f"pulled_ts_range_utc first={df['ts'].iloc[0]} last={df['ts'].iloc[-1]}")
 
@@ -1037,6 +1070,7 @@ def api_indicators_intraday():
                     instrument_key=instrument_key,
                     start_date=pad_from,
                     end_date=pad_to,
+                    budget=budget,
                 )
                 _dbg(f"auto_pad_done received={received} inserted={inserted}")
                 rows_raw = _load_rows()
@@ -1046,7 +1080,7 @@ def api_indicators_intraday():
                 df.rename(columns={"timestamp": "ts"}, inplace=True)
                 for col in ["open", "high", "low", "close", "volume"]:
                     df[col] = pd.to_numeric(df[col], errors="coerce")
-                df = df.sort_values("ts").reset_index(drop=True)
+                df = _validated_completed_frame(df, tf_min)
                 _dbg(f"post_auto_pad_rows={len(df)}")
 
         if len(df) < MIN_CANDLES_INTRADAY:
@@ -1106,7 +1140,7 @@ def api_indicators_intraday():
         effective_cutoff_ist = own_stabilized_cutoff_ist
         anchor_cutoff_ist = None
         if stabilize_with_tf != timeframe:
-            anchor_ts_ist = _load_intraday_ts_ist(symbol, exchange, stabilize_with_tf)
+            anchor_ts_ist = _load_intraday_ts_ist(symbol, exchange, stabilize_with_tf, budget=budget)
             if not anchor_ts_ist.empty:
                 anchor_cutoff_ist = _stabilized_cutoff_ist(
                     anchor_ts_ist, aligned_start_ist, required_warmup_bars
@@ -1156,6 +1190,10 @@ def api_indicators_intraday():
         o = df["open"].to_numpy(dtype=float)
 
         # â”€â”€ Compute all indicators â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        budget.remaining_ms()
+        timings["preparation_ms"] = round((time.perf_counter() - t_start) * 1000, 2)
+        stage = "calculation"
+        compute_start = time.perf_counter()
         ema9   = _ema(c,  9)
         ema21  = _ema(c, 21)
         ema50  = _ema(c, 50)
@@ -1175,9 +1213,7 @@ def api_indicators_intraday():
         vsma20  = _sma(v, 20)
         vsma200 = _sma(v, 200)
         # Volume ratio â€” log-transform (same reasoning as daily).
-        vratio  = np.where(vsma20 > 0,
-                           np.log1p(v / np.where(vsma20 > 0, vsma20, 1.0)),
-                           0.0)
+        vratio  = _volume_ratio(v, vsma20)
 
         # â”€â”€ ORB â€” Opening Range Breakout (fixed clock window) â”€â”€â”€â”€â”€â”€â”€
         # Industry standard: 09:15 to 09:30 IST regardless of TF.
@@ -1185,7 +1221,7 @@ def api_indicators_intraday():
         # derivation drifts by one bar on any missing tick.
         orb_h, orb_l = _orb(h, l, ts_ist,
                              orb_start=dtime(9, 15),
-                             orb_end=dtime(9, 30))
+                             orb_end=dtime(9, 30), tf_min=tf_min)
 
         orb_brk = c > orb_h
         orb_brd = c < orb_l
@@ -1193,7 +1229,7 @@ def api_indicators_intraday():
         # signal and signal_strength are NOT computed here â€” always NULL.
         # orb_breakout / orb_breakdown boolean columns carry ORB state.
         # strategy.py reads those and makes the actual trading decisions.
-        st_sig_str = np.where(c > st_val, "UP", "DOWN")
+        st_sig_str = np.where(st_sig == 1, "UP", "DOWN")
 
         # Stage 2 trim: final aligned start for output/DB writes.
         # All timeframes now begin from the same aligned 09:15 IST session start.
@@ -1240,6 +1276,10 @@ def api_indicators_intraday():
         )
 
         # ── Build rows and upsert (Stored in UTC) ──────────────────
+        timings["calculation_ms"] = round((time.perf_counter() - compute_start) * 1000, 2)
+        budget.remaining_ms()
+        stage = "row_build"
+        row_start = time.perf_counter()
         ts_list = [pd.Timestamp(t).tz_convert("UTC").to_pydatetime() if hasattr(t, "tz") and t.tz is not None else pd.Timestamp(t).tz_localize("UTC").to_pydatetime() for t in df["ts"]]
         now     = datetime.now(timezone.utc)
 
@@ -1256,19 +1296,14 @@ def api_indicators_intraday():
             now,
         )
 
+        timings["row_build_ms"] = round((time.perf_counter() - row_start) * 1000, 2)
+        budget.remaining_ms()
+        stage = "database_write"
+        write_start = time.perf_counter()
         cutoff_ts = ts_list[0]
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                # Purge stale pre-warmup rows from previous runs.
-                cur.execute(
-                    """
-                    DELETE FROM indicators
-                    WHERE symbol=%s AND exchange=%s AND timeframe=%s AND ts < %s
-                    """,
-                    (symbol, exchange, timeframe, cutoff_ts),
-                )
-                execute_values(cur, _UPSERT_SQL, rows)
-                conn.commit()
+        with budget.connection(get_db_conn) as conn:
+            budget.write(conn, _UPSERT_SQL, rows, symbol, exchange, timeframe, cutoff_ts)
+        timings["database_write_ms"] = round((time.perf_counter() - write_start) * 1000, 2)
         _dbg(f"upsert_done rows={len(rows)} cutoff_ts={cutoff_ts}")
 
         first_date = str(df["ts"].iloc[0].date()) if not df.empty else ""
@@ -1281,6 +1316,8 @@ def api_indicators_intraday():
             "timeframe": timeframe,
             "from_date": first_date,
             "to_date": last_date,
+            "timings_ms": timings,
+            "request_budget_seconds": budget.seconds,
             "execution_time_ms": exec_ms,
             "execution_time_sec": round(exec_ms / 1000, 3)
         }
@@ -1304,7 +1341,30 @@ def api_indicators_intraday():
 
         return jsonify(response)
 
+    except (IndicatorTimeout, QueryCanceled, LockNotAvailable, UpstreamTimeout) as exc:
+        elapsed_ms = round((time.perf_counter() - t_start) * 1000, 2)
+        code = "DATABASE_LOCK_TIMEOUT" if isinstance(exc, LockNotAvailable) else "INDICATOR_TIMEOUT"
+        current_app.logger.warning("indicator_timeout code=%s stage=%s elapsed_ms=%s timings_ms=%s",
+                                   code, stage, elapsed_ms, timings)
+        return jsonify({
+            "error": "Indicator operation exceeded its time budget. No partial indicator write was committed.",
+            "code": code, "stage": stage, "execution_time_ms": elapsed_ms,
+            "timings_ms": timings,
+        }), 504
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "INVALID_INDICATOR_INPUT"}), 422
     except Exception:
         traceback.print_exc()
         return jsonify({"error": traceback.format_exc()}), 500
 
+
+    finally:
+        # Emit timings even when Flask's default log level hides INFO messages.
+        print(json.dumps({
+            "event": "indicator_request",
+            "symbol": request.args.get("symbol", ""),
+            "timeframe": request.args.get("timeframe", ""),
+            "stage": stage,
+            "total_ms": round((time.perf_counter() - t_start) * 1000, 2),
+            "timings_ms": timings,
+        }), flush=True)

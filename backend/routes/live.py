@@ -23,6 +23,7 @@ import pandas as pd
 import ta
 from flask import Blueprint, request, jsonify
 from services.indicator_service import (
+    calculate_supertrend,
     calculate_rsi, calculate_ema, calculate_macd, calculate_atr, calculate_bollinger
 )
 
@@ -91,12 +92,18 @@ def redis_load_candles(symbol: str, timeframe: str = "1m", limit: int = 1200) ->
 
 
 def compute_and_store_last_n_indicators(symbol: str, timeframe: str = "1m", n: int = 1):
+    from routes.indicators import _orb, _vwap_intraday, _validated_completed_frame
     ML_SEQ_LEN = 200
     df = redis_load_candles(symbol, timeframe, limit=1200)
     if df.empty or len(df) < ML_SEQ_LEN:
         return False
 
     df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True).dt.tz_convert(IST)
+    if "volume" not in df and "vol" in df:
+        df["volume"] = df["vol"]
+    df = _validated_completed_frame(df, int(timeframe.rstrip("m")))
+    if len(df) < ML_SEQ_LEN:
+        return False
     df.sort_values("ts", inplace=True)
     df["date"] = df["ts"].dt.date
 
@@ -125,30 +132,18 @@ def compute_and_store_last_n_indicators(symbol: str, timeframe: str = "1m", n: i
     df["bollinger_mid"]   = bb_mid
     df["bollinger_upper"] = bb_upper
     df["bollinger_lower"] = bb_lower
-    typical = (high + low + close) / 3
-    vol_cumsum = vol.groupby(df["date"]).cumsum()
-    df["vwap"] = ((typical * vol).groupby(df["date"]).cumsum() / vol_cumsum.replace(0, np.nan)).fillna(typical)
-
-    df["orb_high"] = np.nan
-    df["orb_low"]  = np.nan
-    for d, day_df in df.groupby("date"):
-        orb = day_df[(day_df["ts"].dt.time >= dtime(9,15)) & (day_df["ts"].dt.time <= dtime(9,20))]
-        if orb.empty: continue
-        df.loc[day_df.index, "orb_high"] = orb["high"].max()
-        df.loc[day_df.index, "orb_low"]  = orb["low"].min()
-
+    df["vwap"] = _vwap_intraday(h, l, c, vol.to_numpy(dtype=float), df["ts"].dt.date.map(lambda d: d.toordinal()).to_numpy())
+    df["orb_high"], df["orb_low"] = _orb(h, l, df["ts"], tf_min=int(timeframe.rstrip("m")))
     df["orb_breakout"] = (df["close"] > df["orb_high"]).astype(int)
-    df["orb_breakdown"]= (df["close"] < df["orb_low"]).astype(int)
+    df["orb_breakdown"] = (df["close"] < df["orb_low"]).astype(int)
     df["is_open_candle"]= ((df["ts"].dt.hour==9)&(df["ts"].dt.minute==15)).astype(int)
     df["prev_close"]   = df["close"].shift(1)
     df["gap_percent"]  = ((df["open"]-df["prev_close"])/df["prev_close"]*100).fillna(0)
     df["volatility"]   = df["close"].pct_change().rolling(20).std()
 
-    try:
-        st = ta.trend.STCIndicator(df["close"])
-        supertrend_signal = int(np.sign(st.stc().iloc[-1] - st.stc().iloc[-2]))
-    except Exception:
-        supertrend_signal = 0
+    # Use the same Supertrend definition and direction as historical indicators.
+    _, st_direction = calculate_supertrend(h, l, c, 10, 3.0)
+    supertrend_signal = int(st_direction[-1])
 
     last       = df.iloc[-1]
     candle_ts  = int(last["ts"].timestamp() * 1000)
@@ -169,6 +164,8 @@ def compute_and_store_last_n_indicators(symbol: str, timeframe: str = "1m", n: i
         "orb_breakdown": int(last["orb_breakdown"]), "supertrend_signal": supertrend_signal,
         "is_open_candle": int(last["is_open_candle"]), "ml_ready": True, "sequence_len": len(df),
     }
+    ind_row = {key: (None if isinstance(value, float) and not np.isfinite(value) else value)
+               for key, value in ind_row.items()}
     ind_key = f"live:{symbol}:{timeframe}:indicators"
     redis_client.rpush(ind_key, json.dumps(ind_row))
     redis_client.ltrim(ind_key, -500, -1)

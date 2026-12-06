@@ -1,0 +1,102 @@
+
+# ==========================================
+# CONTROLLER SECTION
+# ==========================================
+
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: candlesticks-wsserver
+  namespace: candlesticks-dev
+
+spec:
+  replicas: 1
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+
+  selector:
+    matchLabels:
+      app: candlesticks-wsserver
+
+  # ========================================
+  # POD SECTION
+  # ========================================
+
+  template:
+    metadata:
+      labels:
+        app: candlesticks-wsserver
+
+    spec:
+      automountServiceAccountToken: false
+
+      # ====================================
+      # CONTAINER SECTION
+      # ====================================
+
+      containers:
+        - name: wsserver
+
+          image: candlesticksdev551acr.azurecr.io/candlesticks-python:ebd4910780ced40c1e04c6cf9e4d0931843b2582
+
+          workingDir: /app/backend
+
+          ports:
+            - name: websocket
+              containerPort: 9000
+
+          envFrom:
+            - configMapRef:
+                name: candlesticks-config
+
+          command:
+            - /bin/sh
+            - -ec
+
+          args:
+            - |
+              REDIS_PASSWORD="$(cat /mnt/secrets-store/redis-password)"
+
+              export REDIS_URL="redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/0"
+              export SECRET_KEY="$(cat /mnt/secrets-store/flask-secret-key)"
+              unset REDIS_PASSWORD
+
+              exec python wsserver.py
+
+          volumeMounts:
+            - name: keyvault-secrets
+              mountPath: /mnt/secrets-store
+              readOnly: true
+
+          readinessProbe:
+            tcpSocket:
+              port: 9000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+              ephemeral-storage: "64Mi"
+
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+              ephemeral-storage: "1Gi"
+
+      # ====================================
+      # POD-LEVEL VOLUMES
+      # ====================================
+
+      volumes:
+        - name: keyvault-secrets
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: wsserver-keyvault

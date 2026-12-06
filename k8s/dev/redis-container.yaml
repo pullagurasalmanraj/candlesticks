@@ -1,0 +1,129 @@
+
+# ==========================================
+# CONTROLLER SECTION
+# ==========================================
+
+apiVersion: apps/v1
+kind: StatefulSet
+
+metadata:
+  name: redis
+  namespace: candlesticks-dev
+
+spec:
+  serviceName: redis
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: redis
+
+  # ========================================
+  # POD SECTION
+  # ========================================
+
+  template:
+    metadata:
+      labels:
+        app: redis
+
+    spec:
+      automountServiceAccountToken: false
+
+      # ====================================
+      # CONTAINER SECTION
+      # ====================================
+
+      containers:
+        - name: redis
+          image: redis:7-alpine
+
+          command:
+            - /bin/sh
+            - -ec
+
+          args:
+            - |
+              umask 077
+
+              REDIS_PASSWORD="$(cat /mnt/secrets-store/redis-password)"
+
+              case "$REDIS_PASSWORD" in
+                ""|*[!a-fA-F0-9]*)
+                  echo "Expected hexadecimal Redis password" >&2
+                  exit 1
+                  ;;
+              esac
+
+              printf 'requirepass %s\nappendonly yes\ndir /data\n' \
+                "$REDIS_PASSWORD" > /tmp/redis.conf
+
+              unset REDIS_PASSWORD
+
+              exec redis-server /tmp/redis.conf
+
+          ports:
+            - name: redis
+              containerPort: 6379
+
+          volumeMounts:
+            - name: redis-data
+              mountPath: /data
+
+            - name: keyvault-secrets
+              mountPath: /mnt/secrets-store
+              readOnly: true
+
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  export REDISCLI_AUTH="$(cat /mnt/secrets-store/redis-password)"
+                  redis-cli ping | grep -qx PONG
+
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+              ephemeral-storage: "64Mi"
+
+            limits:
+              cpu: "250m"
+              memory: "512Mi"
+              ephemeral-storage: "1Gi"
+
+      # ====================================
+      # POD-LEVEL VOLUME SECTION
+      # ====================================
+
+      volumes:
+        - name: keyvault-secrets
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+
+            volumeAttributes:
+              secretProviderClass: redis-keyvault
+
+  # ========================================
+  # CONTROLLER-LEVEL STORAGE SECTION
+  # ========================================
+
+  volumeClaimTemplates:
+    - metadata:
+        name: redis-data
+
+      spec:
+        accessModes:
+          - ReadWriteOnce
+
+        storageClassName: default
+
+        resources:
+          requests:
+            storage: 2Gi

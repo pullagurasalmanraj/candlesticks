@@ -28,14 +28,15 @@ READ_SQL_SAFE_VERSION = "NON_NULL_SAMPLE_V2"
 # -------------------------------------------------
 # Connection helper
 # -------------------------------------------------
-def get_db_conn():
+def get_db_conn(**connection_options):
     """
     Returns a new PostgreSQL connection.
     Caller must close it.
     """
     return psycopg2.connect(
         **DB_CONFIG,
-        cursor_factory=RealDictCursor
+        cursor_factory=RealDictCursor,
+        **connection_options,
     )
 
 

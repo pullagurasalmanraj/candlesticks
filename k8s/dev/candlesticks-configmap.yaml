@@ -1,0 +1,46 @@
+
+apiVersion: v1
+kind: ConfigMap
+
+metadata:
+  name: candlesticks-config
+  namespace: candlesticks-dev
+
+data:
+
+  # PostgreSQL configuration
+  PGHOST: "postgres"
+  PGPORT: "5432"
+  PGDATABASE: "candleticks"
+  PGUSER: "postgres"
+
+  # Application database configuration
+  DB_HOST: "postgres"
+  DB_PORT: "5432"
+  DB_NAME: "candleticks"
+  DB_USER: "postgres"
+
+  # Redis configuration
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+
+  # Python configuration
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+  # Application timeout configuration
+  GUNICORN_TIMEOUT: "120"
+  INDICATOR_REQUEST_TIMEOUT_SECONDS: "110"
+  INDICATOR_STATEMENT_TIMEOUT_MS: "20000"
+  INDICATOR_LOCK_TIMEOUT_MS: "5000"
+
+  # WebSocket configuration
+  WS_HOST: "0.0.0.0"
+  WS_PORT: "9000"
+  SKIP_SSL_VERIFY: "0"
+
+  # Frontend configuration
+  NODE_ENV: "development"
+  VITE_API_PROXY_TARGET: "http://candlesticks-backend:8000"
+  # Upstox OAuth configuration
+  UPSTOX_REDIRECT_URI: "https://candlesticks-dev551.swedencentral.cloudapp.azure.com/"

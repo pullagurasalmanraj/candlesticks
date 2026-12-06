@@ -1,98 +1,244 @@
+
 trigger:
   batch: true
   branches:
     include:
-      - master
-      
-
-pr:
-  branches:
-    include:
-      - master
       - develop
+  paths:
+    exclude:
+      - README.md
+      - CLAUDE.md
+      - 'docs/**'
 
 pool:
-  vmImage: ubuntu-latest
+  vmImage: 'ubuntu-latest'
 
 variables:
-  registryServiceConnection: containerimages
-  nodeVersion: 20.x
+  # Must match the Docker Registry service connection name
+  registryServiceConnection: 'candlesticksdev551acr'
+
+  # Set to the authorized Azure Resource Manager service connection for dev AKS.
+  devAksServiceConnection: 'candlesticks-dev-aks'
+
+  nodeVersion: '20.x'
   pythonVersion: '3.11'
-  backendImageRepository: candlesticks-python
-  frontendImageRepository: candlesticks-frontend
-  nginxImageRepository: candlesticks-nginx
-  postgresImageRepository: candlesticks-postgres
-  PIP_CACHE_DIR: $(Pipeline.Workspace)/.pip
+ 
+  backendImageRepository: 'candlesticks-python'
+  frontendImageRepository: 'candlesticks-frontend'
+  nginxImageRepository: 'candlesticks-nginx'
+  postgresImageRepository: 'candlesticks-postgres'
+
+  PIP_CACHE_DIR: '$(Pipeline.Workspace)/.pip'
 
 stages:
+
+  # ==========================================
+  # STAGE 1: VALIDATE APPLICATION
+  # ==========================================
   - stage: Validate
-    displayName: Validate application
+    displayName: 'Validate application'
+
     jobs:
+
+      - job: DetectChanges
+        displayName: 'Detect affected jobs and test CI routing'
+        steps:
+          - checkout: self
+            clean: true
+            fetchDepth: 1
+          - script: python3 ci/azure-pipelines-changes.py
+            name: changes
+            displayName: 'Compare with the last successful CI run'
+            condition: and(succeeded(), in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI'))
+            env:
+              SYSTEM_ACCESSTOKEN: '$(System.AccessToken)'
+
+          - task: UsePythonVersion@0
+            displayName: 'Use Python $(pythonVersion) for CI tests'
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - task: PipAuthenticate@1
+            displayName: 'Authenticate to Azure Artifacts for coverage.py'
+            condition: and(succeeded(), ne(variables['PythonArtifactFeed'], ''))
+            inputs:
+              artifactFeeds: '$(PythonArtifactFeed)'
+              onlyAddExtraIndex: false
+
+          - bash: |
+              set -e
+              python -m pip install 'coverage>=7,<8'
+              python -m coverage run -m unittest discover -s ci/tests
+              python -m coverage xml -o "$(Build.ArtifactStagingDirectory)/ci-coverage/coverage.xml"
+              echo "##vso[task.setvariable variable=artifact;isOutput=true]ci-coverage-$(System.JobAttempt)"
+            name: coverage
+            displayName: 'Test CI routing and generate coverage'
+            env:
+              COVERAGE_RCFILE: 'ci/.coveragerc'
+              COVERAGE_FILE: '$(Agent.TempDirectory)/ci.coverage'
+
+          - publish: '$(Build.ArtifactStagingDirectory)/ci-coverage'
+            artifact: '$(coverage.artifact)'
+            displayName: 'Publish CI coverage report'
+
+
+
+      # --------------------------------------
+      # FRONTEND JOB
+      # --------------------------------------
       - job: Frontend
-        displayName: Frontend checks
+        displayName: 'Frontend checks'
+        dependsOn: DetectChanges
+        condition: >-
+          and(not(canceled()), in(dependencies.DetectChanges.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+          or(ne(dependencies.DetectChanges.outputs['changes.frontend'], 'false'),
+          ne(dependencies.DetectChanges.outputs['changes.sonar'], 'false')))
+
         steps:
           - checkout: self
             clean: true
 
-          - task: NodeTool@0
-            displayName: Use Node.js $(nodeVersion)
+          - task: UseNode@1
+            displayName: 'Use Node.js $(nodeVersion)'
             inputs:
-              versionSpec: $(nodeVersion)
+              version: '$(nodeVersion)'
 
           - task: Cache@2
-            displayName: Cache npm packages
+            displayName: 'Cache npm packages'
             inputs:
               key: 'npm | "$(Agent.OS)" | frontend/package-lock.json'
               restoreKeys: |
                 npm | "$(Agent.OS)"
-              path: $(Pipeline.Workspace)/.npm
+              path: '$(Pipeline.Workspace)/.npm'
 
-          - script: npm ci --cache $(Pipeline.Workspace)/.npm --prefer-offline
-            workingDirectory: frontend
-            displayName: Install frontend dependencies
+          - script: |
+              set -e
+              npm ci --cache "$(Pipeline.Workspace)/.npm" --prefer-offline
+            workingDirectory: 'frontend'
+            displayName: 'Install frontend dependencies'
 
-          - script: npm run build
-            workingDirectory: frontend
-            displayName: Build React application
+          - script: |
+              set -e
+              npm run test:coverage
+              echo "##vso[task.setvariable variable=artifact;isOutput=true]frontend-coverage-$(System.JobAttempt)"
+            name: coverage
+            workingDirectory: 'frontend'
+            displayName: 'Test dashboard and generate frontend coverage'
 
-          - script: npm audit --audit-level=high
-            workingDirectory: frontend
-            displayName: Audit frontend dependencies
+          - publish: 'frontend/coverage'
+            artifact: '$(coverage.artifact)'
+            displayName: 'Publish frontend coverage report'
+
+          - script: |
+              set -e
+              npm run build
+            workingDirectory: 'frontend'
+            displayName: 'Build React application'
+
+          - script: |
+              npm audit --audit-level=high
+            workingDirectory: 'frontend'
+            displayName: 'Audit frontend dependencies'
             continueOnError: true
 
           - task: PublishPipelineArtifact@1
-            displayName: Publish frontend build
+            displayName: 'Publish frontend build'
             inputs:
-              targetPath: frontend/dist
-              artifact: frontend-dist
+              targetPath: 'frontend/dist'
+              artifact: 'frontend-dist'
+              publishLocation: 'pipeline'
 
+      # --------------------------------------
+      # BACKEND JOB
+      # --------------------------------------
       - job: Backend
-        displayName: Backend checks
+        displayName: 'Backend checks'
+        dependsOn: DetectChanges
+        condition: >-
+          and(not(canceled()), in(dependencies.DetectChanges.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+          ne(dependencies.DetectChanges.outputs['changes.backend'], 'false'))
+
         steps:
           - checkout: self
             clean: true
 
           - task: UsePythonVersion@0
-            displayName: Use Python $(pythonVersion)
+            displayName: 'Use Python $(pythonVersion)'
             inputs:
-              versionSpec: $(pythonVersion)
+              versionSpec: '$(pythonVersion)'
 
           - task: Cache@2
-            displayName: Cache Python packages
+            displayName: 'Cache Python packages'
             inputs:
               key: 'pip | "$(Agent.OS)" | requirements.txt'
               restoreKeys: |
                 pip | "$(Agent.OS)"
-              path: $(PIP_CACHE_DIR)
+              path: '$(PIP_CACHE_DIR)'
 
           - script: |
-              python -m pip install --upgrade pip
-              python -m pip install -r requirements.txt
-              python -m pip install flake8 bandit
-            displayName: Install backend and quality dependencies
+              printf 'Agent: %s, OS: %s, image: %s\n' "$AGENT_NAME" "$AGENT_OS" "${ImageVersion:-unknown}"
+              for name in HTTPS_PROXY https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy \
+                PIP_PROXY PIP_CERT REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do
+                if [[ -n "${!name:-}" ]]; then
+                  printf '%s is set\n' "$name"
+                fi
+              done
 
-          - script: python -m compileall -q backend
-            displayName: Compile Python sources
+              probe() {
+                local url="$1"
+                shift
+                printf 'GET %s %s\n' "$url" "$*"
+                curl --silent --show-error --output /dev/null --connect-timeout 8 --max-time 12 \
+                  --write-out 'HTTP %{http_code}, peer %{remote_ip}, DNS %{time_namelookup}s, TCP %{time_connect}s, TLS %{time_appconnect}s\n' \
+                  "$@" "$url"
+              }
+
+              for url in https://pypi.org/simple/flask/ https://files.pythonhosted.org/; do
+                if ! probe "$url" && ! probe "$url" --ipv4; then
+                  echo "##vso[task.logissue type=warning]HTTPS probe failed for $url using both default addressing and IPv4."
+                fi
+              done
+
+              probe https://registry.npmjs.org/ || echo '##vso[task.logissue type=warning]HTTPS probe failed for the npm registry.'
+            displayName: 'Diagnose PyPI connectivity'
+            condition: and(succeeded(), eq(variables['PythonArtifactFeed'], ''))
+
+          # Set PythonArtifactFeed to project/feed for a project-scoped feed with a PyPI upstream.
+          - task: PipAuthenticate@1
+            displayName: 'Authenticate to Azure Artifacts for Python packages'
+            condition: and(succeeded(), ne(variables['PythonArtifactFeed'], ''))
+            inputs:
+              artifactFeeds: '$(PythonArtifactFeed)'
+              onlyAddExtraIndex: false
+
+          - script: |
+              set -e
+
+              echo "Checking Python version..."
+              python --version
+
+              echo "Checking pip version..."
+              python -m pip --version
+
+              echo "Installing backend dependencies..."
+              python -m pip install \
+                --timeout 60 \
+                --retries 3 \
+                -r requirements.txt
+
+              echo "Installing quality tools..."
+              python -m pip install \
+                --timeout 60 \
+                --retries 3 \
+                flake8 bandit
+
+            displayName: 'Install backend and quality dependencies'
+            env:
+              PIP_CACHE_DIR: $(PIP_CACHE_DIR)
+
+          - script: |
+              python -m compileall -q backend
+            displayName: 'Compile Python sources'
 
           - script: >-
               flake8 backend
@@ -101,86 +247,298 @@ stages:
               --select=E9,F63,F7,F82
               --show-source
               --statistics
-            displayName: Check Python syntax and undefined names
+            displayName: 'Check Python syntax and undefined names'
 
-          - script: python -m unittest discover -s backend/tests -p "test_*.py"
-            displayName: Run backend unit tests
+          - script: |
+              if [ -d backend/tests ]; then
+                python -m unittest discover -s backend/tests -p "test_*.py"
+              else
+                echo "No backend unit tests in this checkout."
+              fi
+            displayName: 'Run backend unit tests'
 
-          - script: bandit -r backend -x backend/MarketDataFeedV3_pb2.py -lll
-            displayName: Scan backend for high-severity security issues
+          - script: |
+              bandit -r backend \
+                -x backend/MarketDataFeedV3_pb2.py \
+                -lll
+            displayName: 'Scan backend for high-severity issues'
 
+      # --------------------------------------
+      # DOCKER COMPOSE JOB
+      # --------------------------------------
       - job: Compose
-        displayName: Docker Compose validation
+        displayName: 'Docker Compose validation'
+        dependsOn: DetectChanges
+        condition: >-
+          and(not(canceled()), in(dependencies.DetectChanges.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+          ne(dependencies.DetectChanges.outputs['changes.compose'], 'false'))
+
         steps:
           - checkout: self
             clean: true
 
-          - script: docker compose version
-            displayName: Show Docker Compose version
+          - script: |
+              docker compose version
+            displayName: 'Show Docker Compose version'
 
-          - script: docker compose config --quiet
-            displayName: Validate Docker Compose configuration
+          - script: |
+              docker compose config --quiet
+            displayName: 'Validate Docker Compose configuration'
 
-  - stage: BuildAndPush
-    displayName: Build and publish container images
+  # ==========================================
+  # STAGE 2: SONARQUBE SAST
+  # ==========================================
+  - stage: SonarQube
+    displayName: 'Static code analysis'
     dependsOn: Validate
-    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    condition: and(succeeded(), ne(dependencies.Validate.outputs['DetectChanges.changes.sonar'], 'false'))
+
+    jobs:
+      - job: CodeAnalysis
+        displayName: 'Scan Candlesticks source'
+        variables:
+          ciCoverageArtifact: $[ stageDependencies.Validate.DetectChanges.outputs['coverage.artifact'] ]
+          frontendCoverageArtifact: $[ stageDependencies.Validate.Frontend.outputs['coverage.artifact'] ]
+
+        # Self-hosted WSL agent
+        pool:
+          name: 'Candlesticks-SAST'
+
+        steps:
+          - checkout: self
+            clean: true
+            fetchDepth: 0
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download CI coverage report'
+            inputs:
+              buildType: 'current'
+              artifactName: '$(ciCoverageArtifact)'
+              targetPath: '$(Agent.TempDirectory)/ci-coverage'
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download frontend coverage report'
+            inputs:
+              buildType: 'current'
+              artifactName: '$(frontendCoverageArtifact)'
+              targetPath: '$(Agent.TempDirectory)/frontend-coverage'
+
+          - task: SonarQubePrepare@8
+            displayName: 'Prepare SonarQube analysis'
+            inputs:
+              SonarQube: 'SonarQube candlesticks'
+              scannerMode: 'cli'
+              configMode: 'manual'
+              cliProjectKey: 'candlesticks'
+              cliProjectName: 'Candlesticks'
+              cliSources: '.'
+              extraProperties: |
+                sonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**,**/.venv/**,**/.terraform/**,**/.env,**/tokens.json,**/myagent/**,**/sonarqube/**,ci/tests/**,frontend/tests/**,frontend/vitest.config.js
+                sonar.tests=ci/tests,frontend/tests,frontend/vitest.config.js
+                sonar.python.version=$(pythonVersion)
+                sonar.python.coverage.reportPaths=$(Agent.TempDirectory)/ci-coverage/coverage.xml
+                sonar.javascript.lcov.reportPaths=$(Agent.TempDirectory)/frontend-coverage/lcov.info
+                sonar.qualitygate.wait=true
+                sonar.qualitygate.timeout=300
+
+          - task: SonarQubeAnalyze@8
+            displayName: 'Run SonarQube scanner'
+
+          - task: SonarQubePublish@8
+            displayName: 'Publish Quality Gate'
+            condition: succeededOrFailed()
+            inputs:
+              pollingTimeoutSec: '300'
+
+  # ==========================================
+  # STAGE 3: BUILD AND PUSH DOCKER IMAGES
+  # ==========================================
+  - stage: BuildAndPush
+    displayName: 'Build and publish container images'
+    dependsOn:
+      - Validate
+      - SonarQube
+
+    condition: >-
+      and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+      ne(variables['Build.Reason'], 'PullRequest'),
+      ne(dependencies.Validate.outputs['DetectChanges.changes.images'], 'false'))
+
     jobs:
       - job: Containers
-        displayName: Publish images to Azure Container Registry
+        displayName: 'Publish images to Azure Container Registry'
+        variables:
+          buildBackend: $[ stageDependencies.Validate.DetectChanges.outputs['changes.build_backend'] ]
+          buildFrontend: $[ stageDependencies.Validate.DetectChanges.outputs['changes.build_frontend'] ]
+          buildNginx: $[ stageDependencies.Validate.DetectChanges.outputs['changes.build_nginx'] ]
+          buildPostgres: $[ stageDependencies.Validate.DetectChanges.outputs['changes.build_postgres'] ]
+
         steps:
           - checkout: self
             clean: true
 
-          # backend and wsserver intentionally share this Python image.
-          - task: Docker@2
-            displayName: Build and push backend/WebSocket image
+          - task: PipAuthenticate@1
+            displayName: 'Authenticate to Azure Artifacts for the backend image'
+            condition: and(succeeded(), ne(variables['buildBackend'], 'false'), ne(variables['PythonArtifactFeed'], ''))
             inputs:
-              command: buildAndPush
-              containerRegistry: $(registryServiceConnection)
-              repository: $(backendImageRepository)
-              Dockerfile: backend/Dockerfile
-              buildContext: .
+              artifactFeeds: '$(PythonArtifactFeed)'
+              onlyAddExtraIndex: false
+
+          # Backend and WebSocket share this Python image
+          - task: Docker@2
+            displayName: 'Build backend/WebSocket image'
+            condition: and(succeeded(), ne(variables['buildBackend'], 'false'))
+            inputs:
+              command: 'build'
+              containerRegistry: '$(registryServiceConnection)'
+              repository: '$(backendImageRepository)'
+              Dockerfile: 'backend/Dockerfile'
+              buildContext: '.'
+              arguments: '--secret id=pip_index_url,env=PIP_INDEX_URL'
+              tags: |
+                $(Build.BuildId)
+                $(Build.SourceVersion)
+                $(Build.SourceBranchName)
+            env:
+              DOCKER_BUILDKIT: '1'
+
+          - task: Docker@2
+            displayName: 'Push backend/WebSocket image'
+            condition: and(succeeded(), ne(variables['buildBackend'], 'false'))
+            inputs:
+              command: 'push'
+              containerRegistry: '$(registryServiceConnection)'
+              repository: '$(backendImageRepository)'
               tags: |
                 $(Build.BuildId)
                 $(Build.SourceVersion)
                 $(Build.SourceBranchName)
 
           - task: Docker@2
-            displayName: Build and push frontend image
+            displayName: 'Build and push frontend image'
+            condition: and(succeeded(), ne(variables['buildFrontend'], 'false'))
             inputs:
-              command: buildAndPush
-              containerRegistry: $(registryServiceConnection)
-              repository: $(frontendImageRepository)
-              Dockerfile: frontend/Dockerfile
-              buildContext: .
+              command: 'buildAndPush'
+              containerRegistry: '$(registryServiceConnection)'
+              repository: '$(frontendImageRepository)'
+              Dockerfile: 'frontend/Dockerfile'
+              buildContext: '.'
               tags: |
                 $(Build.BuildId)
                 $(Build.SourceVersion)
                 $(Build.SourceBranchName)
 
           - task: Docker@2
-            displayName: Build and push Nginx image
+            displayName: 'Build and push Nginx image'
+            condition: and(succeeded(), ne(variables['buildNginx'], 'false'))
             inputs:
-              command: buildAndPush
-              containerRegistry: $(registryServiceConnection)
-              repository: $(nginxImageRepository)
-              Dockerfile: nginx/Dockerfile
-              buildContext: .
+              command: 'buildAndPush'
+              containerRegistry: '$(registryServiceConnection)'
+              repository: '$(nginxImageRepository)'
+              Dockerfile: 'nginx/Dockerfile'
+              buildContext: '.'
               tags: |
                 $(Build.BuildId)
                 $(Build.SourceVersion)
                 $(Build.SourceBranchName)
 
           - task: Docker@2
-            displayName: Build and push PostgreSQL image
+            displayName: 'Build and push PostgreSQL image'
+            condition: and(succeeded(), ne(variables['buildPostgres'], 'false'))
             inputs:
-              command: buildAndPush
-              containerRegistry: $(registryServiceConnection)
-              repository: $(postgresImageRepository)
-              Dockerfile: backend/postgres.Dockerfile
-              buildContext: .
+              command: 'buildAndPush'
+              containerRegistry: '$(registryServiceConnection)'
+              repository: '$(postgresImageRepository)'
+              Dockerfile: 'backend/postgres.Dockerfile'
+              buildContext: '.'
               tags: |
                 $(Build.BuildId)
                 $(Build.SourceVersion)
                 $(Build.SourceBranchName)
+
+  - ${{ if ne(variables.devAksServiceConnection, '') }}:
+    - stage: DeployDevAKS
+      displayName: 'Deploy affected workloads to dev AKS'
+      dependsOn:
+        - Validate
+        - SonarQube
+        - BuildAndPush
+      condition: >-
+        and(not(canceled()), in(dependencies.Validate.result, 'Succeeded', 'SucceededWithIssues'),
+        in(dependencies.SonarQube.result, 'Succeeded', 'Skipped'),
+        or(eq(dependencies.BuildAndPush.result, 'Succeeded'),
+        and(eq(dependencies.BuildAndPush.result, 'Skipped'),
+        eq(dependencies.Validate.outputs['DetectChanges.changes.images'], 'false'))),
+        ne(dependencies.Validate.outputs['DetectChanges.changes.deploy'], 'false'),
+        eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+        ne(variables['Build.Reason'], 'PullRequest'))
+      lockBehavior: runLatest
+
+      jobs:
+        - job: DeployWorkloads
+          displayName: 'Roll out affected Kubernetes workloads'
+          variables:
+            deployFrontend: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_frontend'] ]
+            deployBackend: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_backend'] ]
+            deployWsserver: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_wsserver'] ]
+            deployNginx: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_nginx'] ]
+            deployPostgres: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_postgres'] ]
+            deployRedis: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_redis'] ]
+            deployAppConfig: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_app_config'] ]
+            deploySecretProvider: $[ stageDependencies.Validate.DetectChanges.outputs['changes.deploy_secret_provider'] ]
+          steps:
+            - checkout: self
+
+            - bash: |
+                set -euo pipefail
+                kubectl_path="$(command -v kubectl || true)"
+                if [[ -z "$kubectl_path" ]]; then
+                  echo '##vso[task.logissue type=error]kubectl is missing from the deployment agent image.'
+                  exit 1
+                fi
+                "$kubectl_path" version --client=true
+                echo "##vso[task.setvariable variable=kubectlPath]$kubectl_path"
+              displayName: 'Use kubectl installed on the deployment agent'
+
+            - task: Kubernetes@1
+              displayName: 'Connect to dev AKS'
+              inputs:
+                connectionType: 'Azure Resource Manager'
+                azureSubscriptionEndpoint: ${{ variables.devAksServiceConnection }}
+                azureResourceGroup: 'rg-candlesticks-dev'
+                kubernetesCluster: 'aks-candlesticks-dev'
+                namespace: 'candlesticks-dev'
+                command: login
+                versionOrLocation: 'location'
+                specifyLocation: '$(kubectlPath)'
+
+            - bash: |
+                set -euo pipefail
+                kubectl version --output=json | python3 -c '
+                import json, sys
+                versions = json.load(sys.stdin)
+                client = versions["clientVersion"]
+                server = versions["serverVersion"]
+                print("kubectl:", client["gitVersion"], "AKS:", server["gitVersion"])
+                major_matches = int(client["major"]) == int(server["major"])
+                minor_difference = abs(int(client["minor"].rstrip("+")) - int(server["minor"].rstrip("+")))
+                if not major_matches or minor_difference > 1:
+                    sys.exit("Unsupported kubectl/AKS version difference: use a client within one minor version of the cluster.")
+                '
+              displayName: 'Check kubectl compatibility with dev AKS'
+
+            - bash: bash ci/deploy-dev-aks.sh
+              displayName: 'Apply manifests and wait for rollouts'
+              env:
+                DEPLOY_FRONTEND: $(deployFrontend)
+                DEPLOY_BACKEND: $(deployBackend)
+                DEPLOY_WSSERVER: $(deployWsserver)
+                DEPLOY_NGINX: $(deployNginx)
+                DEPLOY_POSTGRES: $(deployPostgres)
+                DEPLOY_REDIS: $(deployRedis)
+                DEPLOY_APP_CONFIG: $(deployAppConfig)
+                DEPLOY_SECRET_PROVIDER: $(deploySecretProvider)
+                FRONTEND_IMAGE: 'candlesticksdev551acr.azurecr.io/$(frontendImageRepository):$(Build.BuildId)'
+                BACKEND_IMAGE: 'candlesticksdev551acr.azurecr.io/$(backendImageRepository):$(Build.BuildId)'
+                NGINX_IMAGE: 'candlesticksdev551acr.azurecr.io/$(nginxImageRepository):$(Build.BuildId)'
+                POSTGRES_IMAGE: 'candlesticksdev551acr.azurecr.io/$(postgresImageRepository):$(Build.BuildId)'

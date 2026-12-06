@@ -1,5 +1,6 @@
 # Node dependencies
 node_modules/
+frontend/coverage/
 
 # Python
 venv/
@@ -13,9 +14,35 @@ backend/.instrument_sync.lock
 backend/tests
 backend/tokens.json
 
-docs/
+docs/*
+!docs/research/
+docs/research/*
+!docs/research/01_market_story_baseline_audit.md
+!docs/research/01_market_story_baseline_results.json
+!docs/research/01_market_story_baseline_manifest.json
+!docs/research/02A_*
+!docs/research/02B_*
+!docs/research/03_*
+!docs/research/04_*
+!docs/research/04C_*
+experiments/market_replay04c/artifacts/
+experiments/market_replay04c/*.log
+experiments/market_situation/artifacts/
+experiments/market_situation/*.log
+.neural-venv/
+experiments/market_behavior/artifacts/
+experiments/market_behavior/*.log
+.research-postgres-02b/
+.audit-venv/
+.pytest_cache/
+tests/research_baseline/*.log
 scripts/
-research/
+/research/
+
+
+/docs/
+/myagent/
+*.swp
 
 
 # OS files
@@ -26,3 +53,9 @@ Thumbs.db
 # Binaries
 kubectl
 kubectl.exe
+
+# Terraform downloads and local state
+**/.terraform/
+*.tfstate
+*.tfstate.*
+.claude/settings.local.json

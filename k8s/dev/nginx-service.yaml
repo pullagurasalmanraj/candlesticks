@@ -1,0 +1,31 @@
+
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: candlesticks-nginx
+  namespace: candlesticks-dev
+
+  annotations:
+    service.beta.kubernetes.io/azure-load-balancer-resource-group: rg-candlesticks-dev
+    service.beta.kubernetes.io/azure-pip-name: pip-candlesticks-dev
+
+spec:
+  type: LoadBalancer
+
+  loadBalancerSourceRanges:
+    - "0.0.0.0/0"
+
+  selector:
+    app: candlesticks-nginx
+
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+
+    - name: https
+      port: 443
+      targetPort: 443
+      protocol: TCP

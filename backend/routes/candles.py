@@ -499,6 +499,8 @@ def download_daily_upstox():
         c = close.to_numpy(dtype=float)
         df["RSI_14"]      = calculate_rsi(c, 14)
         df["EMA_20"]      = calculate_ema(c, 20)
+        # Preserve the legacy feature; expose the canonical period distinctly.
+        df["EMA_21"]      = calculate_ema(c, 21)
         df["SMA_20"]      = calculate_sma(c, 20)
         macd_line, macd_sig, macd_hist = calculate_macd(c)
         df["MACD"]        = macd_line

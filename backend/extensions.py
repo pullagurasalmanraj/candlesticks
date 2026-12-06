@@ -22,7 +22,7 @@ if redis_lib is not None:
         redis_client = redis_lib.Redis.from_url(REDIS_URL, decode_responses=True)
         redis_client.ping()
         REDIS_ENABLED = True
-        print("[OK] Connected to Redis:", REDIS_URL)
+        print("[OK] Connected to Redis successfully")
     except Exception as e:
         print("[WARN] Redis connection failed:", e)
 else:

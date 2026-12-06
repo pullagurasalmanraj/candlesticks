@@ -1,0 +1,19 @@
+
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: candlesticks-backend
+  namespace: candlesticks-dev
+
+spec:
+  type: ClusterIP
+
+  selector:
+    app: candlesticks-backend
+
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP

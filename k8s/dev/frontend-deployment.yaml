@@ -1,0 +1,70 @@
+
+# ==========================================
+# CONTROLLER SECTION
+# ==========================================
+
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: candlesticks-frontend
+  namespace: candlesticks-dev
+
+spec:
+  replicas: 1
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+
+  selector:
+    matchLabels:
+      app: candlesticks-frontend
+
+  # ========================================
+  # POD SECTION
+  # ========================================
+
+  template:
+    metadata:
+      labels:
+        app: candlesticks-frontend
+
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        sysctls:
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: "80"
+
+      # ====================================
+      # CONTAINER SECTION
+      # ====================================
+
+      containers:
+        - name: frontend
+
+          image: candlesticksdev551acr.azurecr.io/candlesticks-frontend:ebd4910780ced40c1e04c6cf9e4d0931843b2582
+
+          ports:
+            - name: http
+              containerPort: 80
+
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+              ephemeral-storage: "64Mi"
+
+            limits:
+              cpu: "500m"
+              memory: "128Mi"
+              ephemeral-storage: "1Gi"

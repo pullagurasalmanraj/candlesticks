@@ -6,20 +6,76 @@
 # ================================================================
 import numpy as np
 import pandas as pd
+from functools import wraps
+from inspect import signature
 
 
+def _validated(fn):
+    """Reject unknown observations; never smooth through missing input silently."""
+    sig = signature(fn)
+    @wraps(fn)
+    def run(*args, **kwargs):
+        bound = sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        arrays = {}
+        for key in ("arr", "h", "l", "c", "v"):
+            if key in bound.arguments:
+                a = np.asarray(bound.arguments[key], dtype=float)
+                if a.ndim != 1 or not np.isfinite(a).all():
+                    raise ValueError(f"{key} must be a finite one-dimensional array")
+                arrays[key] = a
+                bound.arguments[key] = a
+        if len({len(a) for a in arrays.values()}) > 1:
+            raise ValueError("Indicator arrays must have equal lengths")
+        for key in ("period", "fast", "slow", "signal"):
+            if key in bound.arguments:
+                n = bound.arguments[key]
+                if not isinstance(n, (int, np.integer)) or isinstance(n, bool) or n < 1:
+                    raise ValueError(f"{key} must be a positive integer")
+        for key in ("mult", "num_std"):
+            if key in bound.arguments and (not np.isfinite(bound.arguments[key]) or bound.arguments[key] < 0):
+                raise ValueError(f"{key} must be finite and nonnegative")
+        if "v" in arrays and (arrays["v"] < 0).any():
+            raise ValueError("Volume must be nonnegative")
+        if "h" in arrays and ((arrays["h"] < arrays["l"]) | (arrays["c"] > arrays["h"]) | (arrays["c"] < arrays["l"])).any():
+            raise ValueError("Invalid OHLC envelope")
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                result = fn(*bound.args, **bound.kwargs)
+        except FloatingPointError as exc:
+            raise ValueError("Indicator arithmetic overflow or invalid operation") from exc
+        outputs = result if isinstance(result, tuple) else (result,)
+        if any(np.isinf(a).any() for a in outputs):
+            raise ValueError("Indicator arithmetic overflow")
+        return result
+    return run
+
+
+def validate_ohlcv(df):
+    values = df[["open", "high", "low", "close", "volume"]].to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError("OHLCV contains missing or non-finite observations")
+    o, h, l, c, v = values.T
+    if ((h < l) | (o > h) | (o < l) | (c > h) | (c < l) | (v < 0)).any():
+        raise ValueError("OHLCV has an invalid envelope or negative volume")
+
+
+
+@_validated
 def calculate_ema(arr: np.ndarray | pd.Series, period: int) -> np.ndarray:
     """Calculates Exponential Moving Average."""
     values = np.asarray(arr, dtype=np.float64)
     return pd.Series(values).ewm(span=period, adjust=False).mean().to_numpy()
 
 
+@_validated
 def calculate_sma(arr: np.ndarray | pd.Series, period: int) -> np.ndarray:
     """Calculates Simple Moving Average."""
     values = np.asarray(arr, dtype=np.float64)
     return pd.Series(values).rolling(period).mean().to_numpy()
 
 
+@_validated
 def calculate_rsi(arr: np.ndarray | pd.Series, period: int = 14) -> np.ndarray:
     """
     RSI using Wilder's smoothing (EWM with com=period-1).
@@ -44,6 +100,7 @@ def calculate_rsi(arr: np.ndarray | pd.Series, period: int = 14) -> np.ndarray:
     return rsi
 
 
+@_validated
 def calculate_macd(
     arr: np.ndarray | pd.Series,
     fast: int = 12,
@@ -66,6 +123,7 @@ def calculate_macd(
     return macd_line, signal_line, histogram
 
 
+@_validated
 def calculate_true_range(h: np.ndarray, l: np.ndarray, c: np.ndarray) -> np.ndarray:
     n = len(c)
     if n == 0:
@@ -78,6 +136,7 @@ def calculate_true_range(h: np.ndarray, l: np.ndarray, c: np.ndarray) -> np.ndar
     return np.maximum(tr1, np.maximum(tr2, tr3))
 
 
+@_validated
 def calculate_atr(h: np.ndarray, l: np.ndarray, c: np.ndarray, period: int = 14) -> np.ndarray:
     tr = calculate_true_range(h, l, c)
     if len(tr) == 0:
@@ -85,6 +144,7 @@ def calculate_atr(h: np.ndarray, l: np.ndarray, c: np.ndarray, period: int = 14)
     return pd.Series(tr).ewm(com=period - 1, adjust=False).mean().to_numpy()
 
 
+@_validated
 def calculate_bollinger(arr: np.ndarray | pd.Series, period: int = 20, num_std: float = 2.0):
     values = np.asarray(arr, dtype=np.float64)
     if len(values) == 0:
@@ -99,6 +159,7 @@ def calculate_bollinger(arr: np.ndarray | pd.Series, period: int = 20, num_std: 
     return mid.to_numpy(), upper.to_numpy(), lower.to_numpy()
 
 
+@_validated
 def calculate_obv(c: np.ndarray, v: np.ndarray) -> np.ndarray:
     n = len(c)
     if n == 0:
@@ -107,6 +168,7 @@ def calculate_obv(c: np.ndarray, v: np.ndarray) -> np.ndarray:
     return np.cumsum(direction * v)
 
 
+@_validated
 def calculate_supertrend(
     h: np.ndarray,
     l: np.ndarray,
@@ -146,11 +208,11 @@ def calculate_supertrend(
 
     for i in range(seed_idx + 1, n):
         if st_sig[i-1] == 1:
-            st_val[i] = final_lb[i]
             st_sig[i] = -1 if c[i] < final_lb[i] else 1
         else:
-            st_val[i] = final_ub[i]
             st_sig[i] = 1 if c[i] > final_ub[i] else -1
+
+        st_val[i] = final_lb[i] if st_sig[i] == 1 else final_ub[i]
 
     return st_val, st_sig
 
@@ -200,74 +262,31 @@ def calculate_signals(
 
     strengths = np.clip(np.round(np.abs(score), 2), 0.0, 1.0)
     signals = np.where(score >= 0.40, "BUY", np.where(score <= -0.40, "SELL", "NEUTRAL")).tolist()
+    valid = np.isfinite(c_arr)
+    for a in (ema9, ema21, rsi, macd_h):
+        valid &= np.isfinite(a) if len(a) == n else False
+    valid &= np.isin(st_sig, [1, -1, "1", "-1", "UP", "DOWN", "BUY", "SELL"]) if st_sig is not None and len(st_sig) == n else False
+    strengths[~valid] = np.nan
+    signals = [value if valid[i] else None for i, value in enumerate(signals)]
     return signals, strengths
 
 
 def compute_all_indicators(df: pd.DataFrame, force_recompute: bool = False) -> pd.DataFrame:
-    """
-    Applies standard indicators to an OHLCV DataFrame in-place and returns it.
-    Includes validation to prevent redundant re-computation if indicators are already calculated.
-    Required columns: ['open', 'high', 'low', 'close', 'volume']
+    """Recompute from validated OHLCV; preserve the legacy force argument.
+
+    Cached columns cannot establish freshness after historical candle corrections.
+    EMA20 is retained as a distinct compatibility feature alongside canonical EMA21.
     """
     if df.empty:
         return df
-
-    # Check if key indicator columns are already present and populated
-    indicator_cols = [
-        'ema_9', 'ema_20', 'ema_50', 'ema_200', 'rsi_14',
-        'macd', 'macd_signal', 'macd_hist', 'bb_mid', 'bb_upper',
-        'bb_lower', 'atr_14', 'obv', 'supertrend', 'supertrend_signal'
-    ]
-
-    if not force_recompute and all(col in df.columns for col in indicator_cols):
-        # Fix Bug 2: Validate that indicators exist AND trailing row is populated
-        if not pd.isna(df['rsi_14'].iloc[-1]) and not pd.isna(df['supertrend'].iloc[-1]):
-            return df
-
-    c = df['close'].to_numpy(dtype=np.float64)
-    h = df['high'].to_numpy(dtype=np.float64)
-    l = df['low'].to_numpy(dtype=np.float64)
-    v = df['volume'].to_numpy(dtype=np.float64) if 'volume' in df.columns else np.zeros(len(c))
-
-    def _stale(col: str) -> bool:
-        """True if the column is missing entirely, or exists but its
-        trailing row is still NaN (i.e. never actually computed)."""
-        return col not in df.columns or pd.isna(df[col].iloc[-1])
-
-    # Compute only missing/stale indicator groups unless force_recompute is True
-    if force_recompute or _stale('ema_9'):
-        df['ema_9'] = calculate_ema(c, 9)
-    if force_recompute or _stale('ema_20'):
-        df['ema_20'] = calculate_ema(c, 20)
-    if force_recompute or _stale('ema_50'):
-        df['ema_50'] = calculate_ema(c, 50)
-    if force_recompute or _stale('ema_200'):
-        df['ema_200'] = calculate_ema(c, 200)
-
-    if force_recompute or _stale('rsi_14'):
-        df['rsi_14'] = calculate_rsi(c, 14)
-
-    if force_recompute or any(_stale(k) for k in ['macd', 'macd_signal', 'macd_hist']):
-        macd_line, macd_sig, macd_hist = calculate_macd(c)
-        df['macd'] = macd_line
-        df['macd_signal'] = macd_sig
-        df['macd_hist'] = macd_hist
-
-    if force_recompute or any(_stale(k) for k in ['bb_mid', 'bb_upper', 'bb_lower']):
-        bb_mid, bb_upper, bb_lower = calculate_bollinger(c)
-        df['bb_mid'] = bb_mid
-        df['bb_upper'] = bb_upper
-        df['bb_lower'] = bb_lower
-
-    if force_recompute or _stale('atr_14'):
-        df['atr_14'] = calculate_atr(h, l, c, 14)
-
-    if force_recompute or _stale('obv'):
-        df['obv'] = calculate_obv(c, v)
-
-    if force_recompute or any(_stale(k) for k in ['supertrend', 'supertrend_signal']):
-        st_val, st_sig = calculate_supertrend(h, l, c)
-        df['supertrend'] = st_val
-        df['supertrend_signal'] = st_sig
-
+    validate_ohlcv(df)
+    c, h, l, v = (df[key].to_numpy(dtype=float) for key in ("close", "high", "low", "volume"))
+    for period in (9, 20, 21, 50, 200):
+        df[f"ema_{period}"] = calculate_ema(c, period)
+    df["rsi_14"] = calculate_rsi(c, 14)
+    df["macd"], df["macd_signal"], df["macd_hist"] = calculate_macd(c)
+    df["bb_mid"], df["bb_upper"], df["bb_lower"] = calculate_bollinger(c)
+    df["atr_14"] = calculate_atr(h, l, c, 14)
+    df["obv"] = calculate_obv(c, v)
+    df["supertrend"], df["supertrend_signal"] = calculate_supertrend(h, l, c)
     return df
