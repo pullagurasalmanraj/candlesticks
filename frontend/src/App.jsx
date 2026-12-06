@@ -44,6 +44,8 @@ const BrokersPage         = React.lazy(() => import("./pages/BrokersPage"));
 
 import CreativePageLoader from "./components/CreativePageLoader";
 import NetworkStatusOverlay from "./components/NetworkStatusOverlay";
+import SidebarStocks from "./components/SidebarStocks";
+import { SidebarWorkspaceProvider } from "./context/SidebarWorkspaceContext";
 
 // ── Creative Candlestick page loader ─────────────────────────────
 function SkeletonLoader() {
@@ -149,7 +151,7 @@ function Sidebar({ collapsed, setCollapsed }) {
     });
 
     return (
-        <aside className="app-sidebar" style={{
+        <aside id="app-navigation" className="app-sidebar" data-collapsed={collapsed} style={{
             width:         collapsed ? "var(--sidebar-collapsed)" : "var(--sidebar-width)",
             height:        "100vh",
             flexShrink:    0,
@@ -199,6 +201,7 @@ function Sidebar({ collapsed, setCollapsed }) {
                 )}
 
                 <button
+                    aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
                     onClick={() => setCollapsed(!collapsed)}
                     style={{
                         padding: 6, borderRadius: 6, border: "1px solid var(--border-color)",
@@ -214,7 +217,9 @@ function Sidebar({ collapsed, setCollapsed }) {
             </div>
 
             {/* ── Navigation ───────────────────────────────── */}
-            <nav style={{ flex: 1, padding: "16px 10px", overflowY: "auto", display: "flex", flexDirection: "column", gap: 24 }}>
+            <nav onClick={(event) => {
+                if (event.target.closest("a") && window.matchMedia("(max-width: 760px)").matches) setCollapsed(true);
+            }} style={{ flex: 1, padding: "16px 10px", overflowY: "auto", display: "flex", flexDirection: "column", gap: 18 }}>
 
                 {/* Main section */}
                 <div>
@@ -273,6 +278,9 @@ function Sidebar({ collapsed, setCollapsed }) {
                         })}
                     </div>
                 </div>
+                {!collapsed && <SidebarStocks onNavigate={() => {
+                    if (window.matchMedia("(max-width: 760px)").matches) setCollapsed(true);
+                }} />}
             </nav>
 
             {/* ── Footer ───────────────────────────────────── */}
@@ -354,8 +362,20 @@ function getPageTitle(pathname) {
 // ── App shell ────────────────────────────────────────────────────
 function AppShell() {
     const location  = useLocation();
-    const [collapsed,    setCollapsed]    = useState(false);
+    const [collapsed,    setCollapsed]    = useState(() => window.matchMedia("(max-width: 760px)").matches);
     const [profileOpen,  setProfileOpen]  = useState(false);
+
+    React.useEffect(() => {
+        const media = window.matchMedia("(max-width: 760px)");
+        const resize = event => setCollapsed(event.matches);
+        const escape = event => { if (event.key === "Escape" && media.matches) setCollapsed(true); };
+        media.addEventListener("change", resize);
+        window.addEventListener("keydown", escape);
+        return () => {
+            media.removeEventListener("change", resize);
+            window.removeEventListener("keydown", escape);
+        };
+    }, []);
 
     // Pages that render WITHOUT the sidebar shell
     const STANDALONE_PATHS = ["/login", "/login-success", "/brokers"];
@@ -396,6 +416,7 @@ function AppShell() {
             <NetworkStatusOverlay />
 
             {/* Sidebar */}
+            {!collapsed && <button className="app-mobile-backdrop" aria-label="Close navigation" onClick={() => setCollapsed(true)} />}
             <Sidebar collapsed={collapsed} setCollapsed={setCollapsed} />
 
             {/* Main area */}
@@ -412,12 +433,15 @@ function AppShell() {
                     justifyContent:"space-between",
                     padding:       "0 24px",
                 }}>
-                    <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                        <button className="app-mobile-menu" aria-label="Open navigation" aria-controls="app-navigation" aria-expanded={!collapsed} onClick={() => setCollapsed(false)}><Menu size={19} /></button>
+                        <div>
                         <div style={{ fontSize: "0.65rem", letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--text-muted)" }}>
                             Trading Console
                         </div>
                         <div style={{ fontSize: "0.9rem", fontWeight: 700, fontFamily: "var(--font-display)", color: "var(--text-primary)" }}>
                             {getPageTitle(location.pathname)}
+                        </div>
                         </div>
                     </div>
 
@@ -475,8 +499,10 @@ function AppShell() {
 // on the login page never reach the main app tree after OAuth redirect.
 export default function App() {
     return (
-        <Router>
-            <AppShell />
-        </Router>
+        <SidebarWorkspaceProvider>
+            <Router>
+                <AppShell />
+            </Router>
+        </SidebarWorkspaceProvider>
     );
 }

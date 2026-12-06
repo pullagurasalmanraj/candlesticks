@@ -1,16 +1,15 @@
 // src/pages/Dashboard.jsx
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import DashboardWorkspace from "../components/DashboardWorkspace";
+import { usePublishSidebarWorkspace } from "../context/SidebarWorkspaceContext";
 import "react-datepicker/dist/react-datepicker.css";
-import { useTheme } from "../context/ThemeContext";
-import SkeletonLoader from "../components/SkeletonLoader";
 
 import { INDEX_DEFAULTS, INDEX_NAME_TO_SYMBOL } from "../context/indexes";
 import { normalizeKey } from "../utils/instrumentUtils";
 import { getLtpForInstrument } from "../utils/priceUtils";
-import { formatYMD, startOfDay } from "../utils/dateUtils";
+import { formatYMD } from "../utils/dateUtils";
 import {
     WATCHLIST_CAP_KEYS,
-    WATCHLIST_CAP_OPTIONS,
     WATCHLIST_LEGACY_KEY,
     WATCHLIST_STORAGE_KEY,
     ensureWatchlistsShape,
@@ -24,17 +23,8 @@ import {
 } from "../utils/watchlistUtils";
 
 import SearchBar from "../components/SearchBar";
-import TradingMotivationBanner from "../components/TradingMotivationBanner";
-import MarketSummary from "../components/MarketSummary";
-import IndexStrip from "../components/IndexStrip";
-import LiveTickCard from "../components/LiveTickCard";
-import LiveHeatmap from "../components/LiveHeatmap";
 import DataToolsDrawer from "../components/DataToolsDrawer";
-import ScreenerMetricsCard from "../components/ScreenerMetricsCard";
-import MarketBreadthBarometer from "../components/MarketBreadthBarometer";
-import IntradayMarginCalculator from "../components/IntradayMarginCalculator";
-import ProfileDrawer, { Avatar } from "../components/ProfileDrawer";
-import StockLogo from "../components/StockLogo";
+import ProfileDrawer from "../components/ProfileDrawer";
 
 import useInstrumentSearch from "../hooks/useInstrumentSearch";
 import useWebSocketPrices from "../hooks/useWebSocketPrices.js";
@@ -48,60 +38,6 @@ import {
 } from "../services/subscriptionService";
 import { generateIndicators } from "../services/indicatorService";
 import { downloadExcelAPI } from "../services/exportService";
-
-// ── Section header component ─────────────────────────────────────
-function SectionHeader({ title, subtitle, action }) {
-    return (
-        <div style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: 14,
-        }}>
-            <div>
-                <div style={{
-                    fontSize: "0.7rem",
-                    fontWeight: 700,
-                    letterSpacing: "0.08em",
-                    textTransform: "uppercase",
-                    color: "var(--text-muted)",
-                    fontFamily: "var(--font-body)",
-                    marginBottom: 3,
-                }}>
-                    {subtitle}
-                </div>
-                <div style={{
-                    fontSize: "1rem",
-                    fontWeight: 700,
-                    fontFamily: "var(--font-display)",
-                    color: "var(--text-primary)",
-                    letterSpacing: "-0.01em",
-                }}>
-                    {title}
-                </div>
-            </div>
-            {action}
-        </div>
-    );
-}
-
-// ── Panel card wrapper ───────────────────────────────────────────
-function Panel({ children, style = {} }) {
-    return (
-        <div style={{
-            background: "var(--bg-secondary)",
-            border: "1px solid var(--border-color)",
-            borderRadius: "var(--card-radius)",
-            boxShadow: "var(--shadow-card)",
-            padding: "20px",
-            boxSizing: "border-box",
-            minWidth: 0,
-            ...style,
-        }}>
-            {children}
-        </div>
-    );
-}
 
 function normalizeIndexSnapshot(row) {
     const ltp = Number(row?.ltp);
@@ -138,29 +74,30 @@ function readStoredObject(key) {
 }
 
 export default function Dashboard() {
-    const { theme } = useTheme();
 
     // ── Primary State ────────────────────────────────────────────
     const [selectedInstruments, setSelectedInstruments] = useState(() => readStoredArray("selectedInstruments"));
     const [isApplyingIndicators, setIsApplyingIndicators] = useState(false);
     const [watchlistsByCap, setWatchlistsByCap] = useState(() => readStoredWatchlistsByCap());
     const [activeWatchlistCap, setActiveWatchlistCap] = useState(() => readPreferredWatchlistCap());
-    const [selectedSymbol, setSelectedSymbol] = useState("");
-    const [selectedInstrument, setSelectedInstrument] = useState(null);
-    const [activeSubscriptions, setActiveSubscriptions] = useState(() => readStoredObject("activeSubscriptions"));
+    const [selectedSymbol, setSelectedSymbol] = useState(() => readStoredObject("dashboardSelectedInstrument").symbol || "");
+    const [selectedInstrument, setSelectedInstrument] = useState(() => {
+        const saved = readStoredObject("dashboardSelectedInstrument");
+        return saved.instrument_key && saved.symbol ? saved : null;
+    });
+    const [pendingSubscription, setPendingSubscription] = useState("");
+    const subscriptionLock = useRef(false);
+    const [activeSubscriptions, setActiveSubscriptions] = useState(() => Object.fromEntries(
+        Object.entries(readStoredObject("activeSubscriptions")).filter(([, active]) => active).map(([key]) => [normalizeKey(key), true])
+    ));
 
     // ── View & Layout State ──────────────────────────────────────
-    const [viewMode, setViewMode] = useState("command_center"); // "command_center" | "heatmap" | "workbench"
     const [isToolsOpen, setIsToolsOpen] = useState(false);
-    const [watchlistTab, setWatchlistTab] = useState("auto"); // "auto" | "watchlist" | "barometer"
-    const [sortBy, setSortBy] = useState("default"); // "default" | "gainers" | "losers" | "symbol" | "price" | "subscribed"
-    const [filterCategory, setFilterCategory] = useState("all"); // "all" | "gainers" | "losers" | "subscribed"
     const [fetchedLtpMap, setFetchedLtpMap] = useState({});
 
     const handleFundamentalsLoaded = useCallback((data) => {
         if (data && typeof data.currentPrice === "number" && selectedSymbol) {
-            const cleanSym = String(selectedSymbol || "").split("|").pop().replace(/^(NSE_EQ|NSE_INDEX|BSE_EQ|BSE_INDEX)/, "").replace(/[^A-Z0-9]/g, "");
-            setFetchedLtpMap(prev => ({ ...prev, [cleanSym]: data.currentPrice }));
+            setFetchedLtpMap(prev => ({ ...prev, [selectedSymbol]: data.currentPrice }));
         }
     }, [selectedSymbol]);
 
@@ -179,7 +116,6 @@ export default function Dashboard() {
     // ── Summary & Modal State ────────────────────────────────────
     const [indexData, setIndexData] = useState({});
     const [marketSummary, setMarketSummary] = useState(null);
-    const [asOf, setAsOf] = useState(null);
     const [toast, setToastState] = useState(null);
     const [profileOpen, setProfileOpen] = useState(false);
     const [operationResult, setOperationResult] = useState(null);
@@ -213,20 +149,10 @@ export default function Dashboard() {
         instruments, showResults, setShowResults
     } = useInstrumentSearch();
     const watchlist = useMemo(() => flattenWatchlistsByCap(watchlistsByCap), [watchlistsByCap]);
-    const activeWatchlist = watchlistsByCap[activeWatchlistCap] || [];
     const activeWatchlistLabel = useMemo(
         () => getWatchlistCapLabel(activeWatchlistCap),
         [activeWatchlistCap]
     );
-    const watchlistCountByCap = useMemo(() => {
-        const safe = ensureWatchlistsShape(watchlistsByCap);
-        const counts = {};
-        WATCHLIST_CAP_KEYS.forEach((cap) => {
-            counts[cap] = safe[cap].length;
-        });
-        return counts;
-    }, [watchlistsByCap]);
-
     // ── Init ─────────────────────────────────────────────────────
     useEffect(() => { setIndexData(INDEX_DEFAULTS); }, []);
     useEffect(() => {
@@ -236,7 +162,6 @@ export default function Dashboard() {
         return () => clearTimeout(t);
     }, [toast]);
     useEffect(() => {
-        let cancelled = false;
         const keys = Object.keys(activeSubscriptions);
         if (keys.length > 0) {
             (async () => {
@@ -247,7 +172,6 @@ export default function Dashboard() {
                 }
             })();
         }
-        return () => { cancelled = true; };
     }, []);
     useEffect(() => {
         let cancelled = false;
@@ -271,7 +195,6 @@ export default function Dashboard() {
 
                 setIndexData((prev) => ({ ...prev, ...nextIndexData }));
                 setMarketSummary(payload?.marketSummary || null);
-                setAsOf(payload?.asOf || null);
             } catch {
                 // websocket live ticks still drive the strip
             }
@@ -296,10 +219,8 @@ export default function Dashboard() {
         return map;
     }, [instruments]);
 
-    const { prices, isConnected, isLoading, connectWebSocket, disconnectWebSocket } = useWebSocketPrices(instrumentByKey);
+    const { prices, isConnected, connectWebSocket } = useWebSocketPrices(instrumentByKey);
 
-    const stableConnect = useCallback(() => connectWebSocket?.(), [connectWebSocket]);
-    const stableDisconnect = useCallback(() => disconnectWebSocket?.(), [disconnectWebSocket]);
 
     // ── Persist ──────────────────────────────────────────────────
     useEffect(() => {
@@ -335,26 +256,100 @@ export default function Dashboard() {
     }, []);
 
     // ── Handlers ────────────────────────────────────────────────
+    const selectStock = useCallback((inst) => {
+        setSelectedInstrument(inst);
+        setSelectedSymbol(inst?.symbol || "");
+    }, []);
+
+    const sidebarWorkspace = useMemo(() => ({
+        watchlist, selectedInstruments, activeSubscriptions, prices, isConnected,
+        selectedKey: normalizeKey(selectedInstrument), onSelect: selectStock,
+    }), [watchlist, selectedInstruments, activeSubscriptions, prices, isConnected, selectedInstrument, selectStock]);
+    usePublishSidebarWorkspace(sidebarWorkspace);
+
+    useEffect(() => {
+        if (selectedInstrument) return;
+        const candidates = [...selectedInstruments, ...watchlist];
+        const first = candidates.find(inst => activeSubscriptions[normalizeKey(inst)]) || candidates[0];
+        if (first) selectStock(first);
+    }, [selectedInstrument, selectedInstruments, watchlist, activeSubscriptions, selectStock]);
+    useEffect(() => {
+        try { localStorage.setItem("dashboardSelectedInstrument", JSON.stringify(selectedInstrument || {})); } catch {}
+    }, [selectedInstrument]);
+
+    const saveSubscribedStocks = useCallback((items) => {
+        setSelectedInstruments(prev => {
+            const map = new Map(prev.map(item => [normalizeKey(item), item]));
+            items.forEach(item => map.set(normalizeKey(item), item));
+            return [...map.values()];
+        });
+        setWatchlistsByCap(prevRaw => {
+            const next = ensureWatchlistsShape(prevRaw);
+            items.forEach(item => {
+                if (!findWatchlistCapBySymbol(next, item.symbol)) {
+                    next[activeWatchlistCap].push({ ...item, symbol: normalizeSymbol(item.symbol), cap: activeWatchlistCap });
+                }
+            });
+            return next;
+        });
+    }, [activeWatchlistCap]);
+
     const subscribeToStock = useCallback(async (inst) => {
-        if (!inst) return;
-        const key = inst.instrument_key?.trim();
-        const sym = inst.symbol?.toUpperCase().trim();
-        const isActive = !!activeSubscriptions[key];
-        if (!key) return setToast("Missing instrument key.");
+        const key = normalizeKey(inst);
+        if (!inst?.instrument_key || !key) return setToast({ type: "error", message: "Missing instrument key." });
+        if (subscriptionLock.current) return;
+        subscriptionLock.current = true;
+        setPendingSubscription(key);
         try {
-            if (!isActive) {
+            if (!activeSubscriptions[key]) {
                 await subscribeSymbol(key);
                 setActiveSubscriptions((prev) => ({ ...prev, [key]: true }));
-                setSelectedSymbol(sym);
-                setSelectedInstrument(inst);
-                setToast(`Subscribed: ${sym}`);
+                saveSubscribedStocks([inst]);
+                selectStock(inst);
+                setToast({ type: "success", message: `Subscribed to ${inst.symbol} and saved to your watchlist.` });
             } else {
                 await unsubscribeInstrument(key);
                 setActiveSubscriptions((prev) => { const u = { ...prev }; delete u[key]; return u; });
-                setToast(`Unsubscribed: ${sym}`);
+                setToast({ type: "success", message: `Paused ${inst.symbol}.` });
             }
-        } catch { setToast("Failed to update subscription"); }
-    }, [activeSubscriptions, setToast]);
+        } catch { setToast({ type: "error", message: "Could not update subscription. Please try again." }); }
+        finally { subscriptionLock.current = false; setPendingSubscription(""); }
+    }, [activeSubscriptions, saveSubscribedStocks, selectStock, setToast]);
+
+    const subscribeList = useCallback(async (items) => {
+        const valid = items.filter(item => item.instrument_key && !activeSubscriptions[normalizeKey(item)]);
+        if (!valid.length || subscriptionLock.current) return;
+        subscriptionLock.current = true;
+        setPendingSubscription("batch");
+        try {
+            const keys = [...new Set(valid.map(normalizeKey))];
+            await subscribeInstruments(keys);
+            setActiveSubscriptions(prev => ({ ...prev, ...Object.fromEntries(keys.map(key => [key, true])) }));
+            saveSubscribedStocks(valid);
+            setToast({ type: "success", message: `Subscribed to ${keys.length} stocks and saved them to your watchlists.` });
+        } catch { setToast({ type: "error", message: "Could not subscribe to this list. Please try again." }); }
+        finally { subscriptionLock.current = false; setPendingSubscription(""); }
+    }, [activeSubscriptions, saveSubscribedStocks, setToast]);
+
+    const removeStock = useCallback(async (inst) => {
+        const key = normalizeKey(inst);
+        if (subscriptionLock.current) return;
+        subscriptionLock.current = true;
+        setPendingSubscription(key);
+        try {
+            if (activeSubscriptions[key]) await unsubscribeInstrument(key);
+            setActiveSubscriptions(prev => { const next = { ...prev }; delete next[key]; return next; });
+            setSelectedInstruments(prev => prev.filter(item => normalizeKey(item) !== key));
+            setWatchlistsByCap(prevRaw => {
+                const next = ensureWatchlistsShape(prevRaw);
+                WATCHLIST_CAP_KEYS.forEach(cap => { next[cap] = next[cap].filter(item => normalizeKey(item) !== key); });
+                return next;
+            });
+            if (normalizeKey(selectedInstrument) === key) selectStock(null);
+            setToast({ type: "success", message: `Removed ${inst.symbol} from your workspace.` });
+        } catch { setToast({ type: "error", message: "Could not remove stock. Please try again." }); }
+        finally { subscriptionLock.current = false; setPendingSubscription(""); }
+    }, [activeSubscriptions, selectedInstrument, selectStock, setToast]);
 
     const toggleWatchlist = useCallback((inst) => {
         const sym = normalizeSymbol(inst?.symbol);
@@ -386,71 +381,18 @@ export default function Dashboard() {
         });
     }, [activeWatchlistCap]);
 
-    const handleAddPresetSymbols = useCallback((symbolsList) => {
-        if (!Array.isArray(symbolsList) || symbolsList.length === 0) return;
-
-        const newInstruments = [];
-        symbolsList.forEach((symName) => {
-            const clean = symName.trim().toUpperCase();
-            const inst = instruments.find(i => (i.symbol || i.trading_symbol || "").toUpperCase() === clean) || {
-                symbol: clean,
-                trading_symbol: clean,
-                instrument_key: `NSE_EQ|${clean}`,
-                name: clean,
-            };
-            newInstruments.push(inst);
-        });
-
-        setWatchlistsByCap((prevRaw) => {
-            const prev = ensureWatchlistsShape(prevRaw);
-            const next = { ...prev };
-            const currentCapList = [...(next[activeWatchlistCap] || [])];
-
-            newInstruments.forEach((inst) => {
-                const s = normalizeSymbol(inst.symbol);
-                if (!currentCapList.some(item => normalizeSymbol(item.symbol) === s)) {
-                    currentCapList.push({ ...inst, symbol: s, cap: activeWatchlistCap });
-                }
-            });
-
-            next[activeWatchlistCap] = currentCapList;
-            return next;
-        });
-
-        setSelectedInstruments((prev) => {
-            const existingKeys = new Set(prev.map(i => (i.symbol || i.trading_symbol || "").toUpperCase()));
-            const toAdd = newInstruments.filter(i => !existingKeys.has((i.symbol || i.trading_symbol || "").toUpperCase()));
-            return [...prev, ...toAdd];
-        });
-
-        setToast(`⚡ Added ${newInstruments.length} symbols to ${activeWatchlistLabel}`);
-    }, [instruments, activeWatchlistCap, activeWatchlistLabel, setToast]);
-
-    // ── Batch Action Handlers ────────────────────────────────────
-    const streamAllWorkingList = useCallback(async () => {
-        const keys = selectedInstruments.map((inst) => inst.instrument_key?.trim()).filter(Boolean);
-        if (keys.length === 0) return setToast("No instruments in working list.");
-        try {
-            setToast("Subscribing to all working list instruments...");
-            await subscribeInstruments(keys);
-            const next = { ...activeSubscriptions };
-            keys.forEach((k) => { next[k] = true; });
-            setActiveSubscriptions(next);
-            setToast(`Streaming ${keys.length} instruments`);
-        } catch {
-            setToast("Failed to subscribe all instruments.");
-        }
-    }, [selectedInstruments, activeSubscriptions, setToast]);
-
     const pauseAllStreams = useCallback(async () => {
+        if (subscriptionLock.current) return;
+        subscriptionLock.current = true;
+        setPendingSubscription("batch");
         try {
-            setToast("Pausing all live streams...");
             await unsubscribeAllInstruments();
             setActiveSubscriptions({});
-            setToast("All live streams paused.");
+            setToast({ type: "success", message: "All subscriptions paused." });
         } catch {
-            setToast("Failed to pause streams.");
+            setToast({ type: "error", message: "Could not pause subscriptions. Please try again." });
         }
+        finally { subscriptionLock.current = false; setPendingSubscription(""); }
     }, [setToast]);
 
     const handleOpenToolsForSymbol = useCallback((sym) => {
@@ -461,63 +403,6 @@ export default function Dashboard() {
         }
         setIsToolsOpen(true);
     }, [selectedInstruments, watchlist]);
-
-    // ── Process Dynamic Sorting & Filtering ──────────────────────
-    const processList = useCallback((list) => {
-        let result = [...list];
-
-        if (filterCategory === "gainers") {
-            result = result.filter(item => {
-                const key = normalizeKey(item);
-                const p = prices[key] || prices[(item.symbol || "").toUpperCase()];
-                return p && (p.percent ?? 0) > 0;
-            });
-        } else if (filterCategory === "losers") {
-            result = result.filter(item => {
-                const key = normalizeKey(item);
-                const p = prices[key] || prices[(item.symbol || "").toUpperCase()];
-                return p && (p.percent ?? 0) < 0;
-            });
-        } else if (filterCategory === "subscribed") {
-            result = result.filter(item => {
-                const key = normalizeKey(item);
-                return !!activeSubscriptions[key];
-            });
-        }
-
-        result.sort((a, b) => {
-            const keyA = normalizeKey(a);
-            const keyB = normalizeKey(b);
-            const pA = prices[keyA] || prices[(a.symbol || "").toUpperCase()] || {};
-            const pB = prices[keyB] || prices[(b.symbol || "").toUpperCase()] || {};
-
-            if (sortBy === "gainers") return (pB.percent ?? -999) - (pA.percent ?? -999);
-            if (sortBy === "losers") return (pA.percent ?? 999) - (pB.percent ?? 999);
-            if (sortBy === "price") return (pB.ltp ?? 0) - (pA.ltp ?? 0);
-            if (sortBy === "symbol") return (a.symbol || "").localeCompare(b.symbol || "");
-            if (sortBy === "subscribed") return (activeSubscriptions[keyB] ? 1 : 0) - (activeSubscriptions[keyA] ? 1 : 0);
-            return 0;
-        });
-
-        return result;
-    }, [filterCategory, sortBy, prices, activeSubscriptions]);
-
-    const filteredWorkingList = useMemo(() => processList(selectedInstruments), [processList, selectedInstruments]);
-    const filteredWatchlist = useMemo(() => processList(activeWatchlist), [processList, activeWatchlist]);
-
-    // Combine unique items for Heatmap
-    const heatmapItems = useMemo(() => {
-        const map = new Map();
-        selectedInstruments.forEach(item => {
-            const sym = (item.symbol || "").toUpperCase();
-            if (sym) map.set(sym, item);
-        });
-        watchlist.forEach(item => {
-            const sym = (item.symbol || "").toUpperCase();
-            if (sym && !map.has(sym)) map.set(sym, item);
-        });
-        return processList(Array.from(map.values()));
-    }, [selectedInstruments, watchlist, processList]);
 
     // ── Data Tools API Calls ─────────────────────────────────────
     const applyIndicators = async () => {
@@ -764,14 +649,6 @@ export default function Dashboard() {
         }
     };
 
-    if (isLoading) {
-        return (
-            <div style={{ minHeight: "calc(100vh - var(--navbar-height))", background: "var(--bg-primary)" }}>
-                <SkeletonLoader />
-            </div>
-        );
-    }
-
     const user = localStorage.getItem("user") || "Trader";
     const hour = new Date().getHours();
     const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
@@ -906,655 +783,27 @@ export default function Dashboard() {
                 setForce={setForce}
             />
 
-            <div style={{
-                maxWidth: "var(--max-width)",
-                margin: "0 auto",
-                padding: "24px var(--content-padding)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 20,
-            }}>
-                {/* ── HEADER TOOLBAR — Greeting + Search + View Switcher + Data Tools Trigger ── */}
-                <div style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 16,
-                    flexWrap: "wrap",
-                    width: "100%",
-                }}>
-                    {/* Greeting & Avatar */}
-                    <div style={{ display: "flex", alignItems: "center", gap: 12, flexShrink: 0 }}>
-                        <Avatar size={42} onClick={() => setProfileOpen(true)} />
-                        <div>
-                            <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", fontWeight: 500 }}>
-                                {greeting},
-                            </div>
-                            <div
-                                onClick={() => setProfileOpen(true)}
-                                style={{
-                                    fontSize: "1.25rem", fontWeight: 700, fontFamily: "var(--font-display)",
-                                    color: "var(--text-primary)", cursor: "pointer",
-                                }}
-                            >
-                                {user} <span style={{ color: "var(--accent-blue)" }}>↗</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* Search Bar */}
-                    <div style={{ flex: 1, display: "flex", justifyContent: "center", maxWidth: 480, minWidth: 260 }}>
-                        <SearchBar
-                            search={search}
-                            setSearch={setSearch}
-                            showResults={showResults}
-                            setShowResults={setShowResults}
-                            debouncedSearch={debouncedSearch}
-                            instruments={instruments}
-                            watchlist={watchlist}
-                            activeWatchlistCapLabel={activeWatchlistLabel}
-                            toggleWatchlist={toggleWatchlist}
-                            setSelectedSymbol={setSelectedSymbol}
-                            setSelectedInstrument={setSelectedInstrument}
-                            setSelectedInstruments={setSelectedInstruments}
-                            getLtpForInstrument={getLtpForInstrument}
-                            prices={prices}
-                        />
-                    </div>
-
-                    {/* View Switcher + Data Tools Trigger + WS Status */}
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-
-                        {/* View Switcher Tabs */}
-                        <div style={{
-                            display: "flex", background: "var(--bg-secondary)",
-                            border: "1px solid var(--border-color)", borderRadius: 8, padding: 3, gap: 3
-                        }}>
-                            {[
-                                { id: "command_center", label: "📊 Stream Terminal" },
-                                { id: "heatmap", label: "🔥 Heatmap Matrix" },
-                                { id: "workbench", label: "🎯 Analytical Focus" },
-                            ].map(tab => (
-                                <button
-                                    key={tab.id}
-                                    onClick={() => setViewMode(tab.id)}
-                                    style={{
-                                        border: "none", borderRadius: 6, padding: "6px 12px",
-                                        fontSize: "0.74rem", fontWeight: 600, cursor: "pointer",
-                                        background: viewMode === tab.id ? "var(--accent-blue)" : "transparent",
-                                        color: viewMode === tab.id ? "var(--accent-contrast)" : "var(--text-muted)",
-                                        transition: "all 0.15s ease",
-                                    }}
-                                >
-                                    {tab.label}
-                                </button>
-                            ))}
-                        </div>
-
-                        {/* ⚡ Data Tools Floating Drawer Button */}
-                        <button
-                            type="button"
-                            onClick={() => setIsToolsOpen(true)}
-                            style={{
-                                border: "1px solid var(--accent-blue)",
-                                borderRadius: 8,
-                                background: "var(--accent-blue-muted)",
-                                color: "var(--accent-blue)",
-                                padding: "7px 14px",
-                                fontSize: "0.78rem",
-                                fontWeight: 700,
-                                fontFamily: "var(--font-body)",
-                                cursor: "pointer",
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                boxShadow: "var(--shadow-glow-blue)",
-                                transition: "all 0.15s ease",
-                            }}
-                            onMouseEnter={(e) => e.currentTarget.style.transform = "scale(1.04)"}
-                            onMouseLeave={(e) => e.currentTarget.style.transform = "scale(1)"}
-                        >
-                            <span>⚡ Data Tools</span>
-                            {selectedSymbol && (
-                                <span style={{
-                                    fontSize: "0.62rem",
-                                    background: "var(--accent-blue)",
-                                    color: "var(--accent-contrast)",
-                                    borderRadius: 4,
-                                    padding: "1px 5px"
-                                }}>
-                                    {selectedSymbol}
-                                </span>
-                            )}
-                        </button>
-
-                        <TradingMotivationBanner />
-                        <MarketSummary marketSummary={marketSummary} asOf={asOf} />
-                    </div>
-                </div>
-
-                {/* ── ROW 2 — Index Strip ──────────────────────── */}
-                <IndexStrip prices={prices} indexData={indexData} />
-
-                {/* ── CONTROL BAR — Filters, Sorting & Batch Actions ─────── */}
-                <div style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    flexWrap: "wrap",
-                    background: "var(--bg-secondary)",
-                    border: "1px solid var(--border-color)",
-                    borderRadius: "var(--card-radius)",
-                    padding: "10px 16px",
-                }}>
-                    {/* Filter Category Pills */}
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", textTransform: "uppercase", fontWeight: 700 }}>
-                            Filter:
-                        </span>
-                        {[
-                            { id: "all", label: "All Stocks" },
-                            { id: "gainers", label: "🟢 Gainers" },
-                            { id: "losers", label: "🔴 Losers" },
-                            { id: "subscribed", label: "⚡ Streaming" },
-                        ].map(f => (
-                            <button
-                                key={f.id}
-                                onClick={() => setFilterCategory(f.id)}
-                                style={{
-                                    borderRadius: 20,
-                                    border: `1px solid ${filterCategory === f.id ? "var(--accent-blue)" : "var(--border-subtle)"}`,
-                                    background: filterCategory === f.id ? "var(--accent-blue-muted)" : "transparent",
-                                    color: filterCategory === f.id ? "var(--accent-blue)" : "var(--text-muted)",
-                                    fontSize: "0.7rem", fontWeight: 600, padding: "3px 10px", cursor: "pointer",
-                                }}
-                            >
-                                {f.label}
-                            </button>
-                        ))}
-                    </div>
-
-                    {/* Sorting Dropdown & Batch Stream Controls */}
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", fontWeight: 700 }}>Sort By:</span>
-                            <select
-                                value={sortBy}
-                                onChange={(e) => setSortBy(e.target.value)}
-                                style={{
-                                    background: "var(--bg-tertiary)",
-                                    border: "1px solid var(--border-color)",
-                                    borderRadius: 6,
-                                    color: "var(--text-primary)",
-                                    fontSize: "0.74rem",
-                                    padding: "4px 8px",
-                                    outline: "none",
-                                }}
-                            >
-                                <option value="default">Default Order</option>
-                                <option value="gainers">Top Gainers (% High to Low)</option>
-                                <option value="losers">Top Losers (% Low to High)</option>
-                                <option value="symbol">Symbol Name (A-Z)</option>
-                                <option value="price">Price (LTP High to Low)</option>
-                                <option value="subscribed">Streaming Active First</option>
-                            </select>
-                        </div>
-
-                        {/* Batch Action Buttons */}
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <button
-                                type="button"
-                                onClick={streamAllWorkingList}
-                                title="Subscribe WSS ticks for all working list stocks"
-                                style={{
-                                    border: "1px solid rgba(0,230,118,0.4)",
-                                    background: "var(--glow-green)",
-                                    color: "var(--accent-up)",
-                                    borderRadius: 6, padding: "4px 10px",
-                                    fontSize: "0.7rem", fontWeight: 700, cursor: "pointer",
-                                }}
-                            >
-                                ▶ Stream All
-                            </button>
-
-                            <button
-                                type="button"
-                                onClick={pauseAllStreams}
-                                title="Pause all live WSS tick subscriptions"
-                                style={{
-                                    border: "1px solid rgba(255,82,82,0.4)",
-                                    background: "var(--glow-red)",
-                                    color: "var(--accent-down)",
-                                    borderRadius: 6, padding: "4px 10px",
-                                    fontSize: "0.7rem", fontWeight: 700, cursor: "pointer",
-                                }}
-                            >
-                                ■ Pause All
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
-                {/* ── MAIN CONTENT GRID — Dynamic views occupy 100% of Grid ────────── */}
-
-                {/* VIEW MODE 1: COMMAND CENTER (Default Split Live Stream Grid) */}
-                {viewMode === "command_center" && (
-                    <div style={{
-                        display: "grid",
-                        gridTemplateColumns: "1fr 1fr",
-                        gap: 16,
-                        width: "100%",
-                    }}>
-                        {/* COLUMN 1: Dynamic Watchlist Stream & Market Barometer */}
-                        <Panel>
-                            <SectionHeader
-                                subtitle="Market Watchlist & Macro Cockpit"
-                                title={watchlistTab === "barometer" ? "Market Breadth & Sector Barometer" : activeWatchlistLabel}
-                                action={
-                                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                        <div style={{
-                                            display: "flex",
-                                            background: "var(--bg-tertiary)",
-                                            border: "1px solid var(--border-color)",
-                                            borderRadius: 6,
-                                            padding: 2,
-                                            gap: 2,
-                                        }}>
-                                            <button
-                                                type="button"
-                                                onClick={() => setWatchlistTab("watchlist")}
-                                                style={{
-                                                    background: watchlistTab !== "barometer" ? "var(--accent-blue)" : "transparent",
-                                                    color: watchlistTab !== "barometer" ? "var(--accent-contrast)" : "var(--text-muted)",
-                                                    border: "none",
-                                                    borderRadius: 4,
-                                                    padding: "3px 8px",
-                                                    fontSize: "0.68rem",
-                                                    fontWeight: 600,
-                                                    cursor: "pointer",
-                                                }}
-                                            >
-                                                📋 Watchlist ({watchlist.length})
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => setWatchlistTab("barometer")}
-                                                style={{
-                                                    background: watchlistTab === "barometer" ? "var(--accent-blue)" : "transparent",
-                                                    color: watchlistTab === "barometer" ? "var(--accent-contrast)" : "var(--text-muted)",
-                                                    border: "none",
-                                                    borderRadius: 4,
-                                                    padding: "3px 8px",
-                                                    fontSize: "0.68rem",
-                                                    fontWeight: 600,
-                                                    cursor: "pointer",
-                                                }}
-                                            >
-                                                🧭 Market Barometer
-                                            </button>
-                                        </div>
-                                    </div>
-                                }
-                            />
-
-                            {/* If Barometer View is Active OR Watchlist is Empty */}
-                            {(watchlistTab === "barometer" || (watchlistTab === "auto" && filteredWatchlist.length === 0)) ? (
-                                <MarketBreadthBarometer
-                                    onAddPreset={handleAddPresetSymbols}
-                                    onSelectSymbol={handleOpenToolsForSymbol}
-                                />
-                            ) : (
-                                <>
-                                    {/* Market Cap Filter Pills */}
-                                    <div style={{ display: "flex", gap: 6, marginBottom: 14, flexWrap: "wrap" }}>
-                                        {WATCHLIST_CAP_OPTIONS.map((capItem) => {
-                                            const isActive = activeWatchlistCap === capItem.key;
-                                            return (
-                                                <button
-                                                    key={capItem.key}
-                                                    onClick={() => setActiveWatchlistCap(capItem.key)}
-                                                    style={{
-                                                        borderRadius: 999,
-                                                        border: `1px solid ${isActive ? "var(--accent-blue)" : "var(--border-color)"}`,
-                                                        background: isActive ? "rgba(59,130,246,0.18)" : "var(--bg-secondary)",
-                                                        color: isActive ? "var(--accent-blue)" : "var(--text-muted)",
-                                                        fontSize: "0.68rem", fontWeight: 600, padding: "4px 10px", cursor: "pointer",
-                                                    }}
-                                                >
-                                                    {capItem.label} ({watchlistCountByCap[capItem.key] || 0})
-                                                </button>
-                                            );
-                                        })}
-                                    </div>
-
-                                    {/* Watchlist Cards List */}
-                                    {filteredWatchlist.length === 0 ? (
-                                        <MarketBreadthBarometer
-                                            onAddPreset={handleAddPresetSymbols}
-                                            onSelectSymbol={handleOpenToolsForSymbol}
-                                        />
-                                    ) : (
-                                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                                            {filteredWatchlist.map((w) => {
-                                                const sym = (w.symbol || "").toUpperCase();
-                                                const key = normalizeKey(w);
-                                                return (
-                                                    <LiveTickCard
-                                                        key={key || sym}
-                                                        item={w}
-                                                        priceData={prices[key] || prices[sym]}
-                                                        selectedSymbol={selectedSymbol}
-                                                        activeSubscriptions={activeSubscriptions}
-                                                        normalizeKey={normalizeKey}
-                                                        setSelectedSymbol={setSelectedSymbol}
-                                                        setSelectedInstrument={setSelectedInstrument}
-                                                        subscribeToStock={subscribeToStock}
-                                                        onOpenTools={handleOpenToolsForSymbol}
-                                                        onRemove={(inst) => toggleWatchlist(inst)}
-                                                    />
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                </>
-                            )}
-                        </Panel>
-
-                        {/* COLUMN 2: Working List & Active Live Stream Cards */}
-                        <Panel>
-                            <SectionHeader
-                                subtitle="Working Stream List"
-                                title="Active Streaming Tickers"
-                                action={
-                                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                                        <span style={{
-                                            fontSize: "0.7rem", fontFamily: "var(--font-mono)",
-                                            color: "var(--accent-up)", background: "var(--glow-green)",
-                                            border: "1px solid rgba(0,230,118,0.3)", borderRadius: 6, padding: "2px 8px"
-                                        }}>
-                                            {Object.keys(activeSubscriptions).length} active WSS streams
-                                        </span>
-                                        {selectedInstruments.length > 0 && (
-                                            <button
-                                                type="button"
-                                                onClick={() => setSelectedInstruments([])}
-                                                style={{
-                                                    background: "transparent", border: "none",
-                                                    color: "var(--accent-down)", fontSize: "0.7rem", cursor: "pointer",
-                                                    fontWeight: 600,
-                                                }}
-                                            >
-                                                Clear All
-                                            </button>
-                                        )}
-                                    </div>
-                                }
-                            />
-
-                            {filteredWorkingList.length === 0 ? (
-                                <div style={{
-                                    display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
-                                    minHeight: 180, border: "1px dashed var(--border-subtle)", borderRadius: 10,
-                                    color: "var(--text-muted)", fontSize: "0.8rem", textAlign: "center", gap: 8, padding: 20
-                                }}>
-                                    <div style={{ fontSize: "1.5rem" }}>🔍</div>
-                                    <div>Use the search bar above to add stocks to your working list.</div>
-                                </div>
-                            ) : (
-                                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                                    {filteredWorkingList.map((item) => {
-                                        const sym = (item.symbol || "").toUpperCase();
-                                        const key = normalizeKey(item);
-                                        return (
-                                            <LiveTickCard
-                                                key={key || sym}
-                                                item={item}
-                                                priceData={prices[key] || prices[sym]}
-                                                selectedSymbol={selectedSymbol}
-                                                activeSubscriptions={activeSubscriptions}
-                                                normalizeKey={normalizeKey}
-                                                setSelectedSymbol={setSelectedSymbol}
-                                                setSelectedInstrument={setSelectedInstrument}
-                                                subscribeToStock={subscribeToStock}
-                                                onOpenTools={handleOpenToolsForSymbol}
-                                                onRemove={(inst) => {
-                                                    setSelectedInstruments(prev => prev.filter(p => normalizeKey(p) !== normalizeKey(inst)));
-                                                }}
-                                            />
-                                        );
-                                    })}
-                                </div>
-                            )}
-                        </Panel>
-                    </div>
-                )}
-
-                {/* VIEW MODE 2: HEATMAP MATRIX (Full-width dynamic visual grid) */}
-                {viewMode === "heatmap" && (
-                    <Panel>
-                        <SectionHeader
-                            subtitle="Visual Stream Matrix"
-                            title="Live Performance Heatmap"
-                            action={
-                                <span style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
-                                    {heatmapItems.length} symbols in matrix
-                                </span>
-                            }
-                        />
-                        <LiveHeatmap
-                            items={heatmapItems}
-                            prices={prices}
-                            selectedSymbol={selectedSymbol}
-                            activeSubscriptions={activeSubscriptions}
-                            normalizeKey={normalizeKey}
-                            setSelectedSymbol={setSelectedSymbol}
-                            setSelectedInstrument={setSelectedInstrument}
-                            onOpenTools={handleOpenToolsForSymbol}
-                        />
-                    </Panel>
-                )}
-
-                {/* VIEW MODE 3: ANALYTICAL WORKBENCH (Hero Stock Header + Vertical Screener Ratios + Quick Data Tools) */}
-                {viewMode === "workbench" && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                        <Panel>
-                            <SectionHeader
-                                subtitle="Analytical Focus"
-                                title={selectedSymbol ? `${selectedSymbol} Analytical Focus` : "Select a Stock to Focus Analytics"}
-                                action={
-                                    selectedSymbol && (
-                                        <button
-                                            type="button"
-                                            onClick={() => setIsToolsOpen(true)}
-                                            style={{
-                                                background: "var(--accent-gradient)",
-                                                color: "var(--accent-contrast)",
-                                                border: "none", borderRadius: 8, padding: "8px 16px",
-                                                fontSize: "0.8rem", fontWeight: 700, cursor: "pointer",
-                                                boxShadow: "var(--shadow-glow-blue)",
-                                                display: "flex", alignItems: "center", gap: 6,
-                                            }}
-                                        >
-                                            <span>⚡ Data Tools Workbench</span>
-                                        </button>
-                                    )
-                                }
-                            />
-
-                            {selectedSymbol ? (
-                                <div style={{
-                                    display: "grid",
-                                    gridTemplateColumns: "minmax(0, 1fr) 300px",
-                                    gap: 20,
-                                    width: "100%",
-                                    boxSizing: "border-box",
-                                    alignItems: "start",
-                                }}>
-                                    {/* Left Column: Hero Stock Header + Screener Vertical Fundamentals Stack */}
-                                    <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0, overflow: "hidden" }}>
-
-                                        {/* Hero Stock Header */}
-                                        <div style={{
-                                            display: "flex", alignItems: "center", justifyContent: "space-between",
-                                            background: "var(--bg-secondary)",
-                                            padding: "20px 24px", borderRadius: "var(--card-radius)",
-                                            border: "1px solid var(--border-color)",
-                                            boxShadow: "var(--shadow-card)",
-                                            gap: 16,
-                                            flexWrap: "wrap",
-                                            boxSizing: "border-box",
-                                        }}>
-                                            <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-                                                <StockLogo symbol={selectedSymbol} size={48} borderRadius={12} />
-                                                <div>
-                                                    <div style={{ fontSize: "1.6rem", fontWeight: 700, fontFamily: "var(--font-display)", color: "var(--text-primary)", lineHeight: 1.1 }}>
-                                                        {selectedSymbol}
-                                                    </div>
-                                                    <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", fontFamily: "var(--font-mono)", marginTop: 4 }}>
-                                                        {selectedInstrument?.instrument_key || selectedSymbol} • NSE EQ
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            <div style={{ textAlign: "right" }}>
-                                                {(() => {
-                                                    const key = selectedInstrument ? normalizeKey(selectedInstrument) : selectedSymbol;
-                                                    const cleanSym = String(selectedSymbol || "").split("|").pop().replace(/^(NSE_EQ|NSE_INDEX|BSE_EQ|BSE_INDEX)/, "").replace(/[^A-Z0-9]/g, "");
-                                                    const p = prices[key] || prices[selectedSymbol] || prices[cleanSym] || prices[`NSE_EQ:${cleanSym}`] || {};
-                                                    const ltp = typeof p.ltp === "number" ? p.ltp : fetchedLtpMap[cleanSym];
-                                                    const pct = p.percent ?? 0;
-                                                    const isUp = (p.change ?? 0) >= 0;
-                                                    const hasP = typeof ltp === "number";
-                                                    const misPrice = hasP ? (ltp * 0.20) : null;
-                                                    return (
-                                                        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-                                                            <div style={{
-                                                                fontSize: "1.8rem", fontWeight: 700, fontFamily: "var(--font-mono)",
-                                                                color: hasP ? (isUp ? "var(--accent-up)" : "var(--accent-down)") : "var(--text-muted)",
-                                                                fontVariantNumeric: "tabular-nums", lineHeight: 1.1,
-                                                            }}>
-                                                                {hasP ? `₹${ltp.toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "Fetching LTP..."}
-                                                            </div>
-                                                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                                                                <span style={{
-                                                                    fontSize: "0.85rem", fontWeight: 700, fontFamily: "var(--font-mono)",
-                                                                    color: hasP ? (isUp ? "var(--accent-up)" : "var(--accent-down)") : "var(--text-muted)",
-                                                                    fontVariantNumeric: "tabular-nums",
-                                                                }}>
-                                                                    {hasP ? `${isUp ? "▲ +" : "▼ "}${pct.toFixed(2)}%` : "Live Price"}
-                                                                </span>
-                                                                {misPrice && (
-                                                                    <span style={{
-                                                                        fontSize: "0.7rem", fontWeight: 800, fontFamily: "var(--font-mono)",
-                                                                        color: "var(--accent-blue)", background: "var(--accent-blue-muted)",
-                                                                        border: "1px solid var(--glow)", borderRadius: 4, padding: "1px 6px"
-                                                                    }}>
-                                                                        MIS: ₹{misPrice.toLocaleString("en-IN", { minimumFractionDigits: 2 })} (5x)
-                                                                    </span>
-                                                                )}
-                                                            </div>
-                                                        </div>
-                                                    );
-                                                })()}
-                                            </div>
-                                        </div>
-
-                                        {/* Screener.in Vertical Market Cap & Fundamentals Card */}
-                                        <ScreenerMetricsCard
-                                            symbol={selectedSymbol}
-                                            instrument={selectedInstrument}
-                                            priceData={prices[selectedInstrument ? normalizeKey(selectedInstrument) : selectedSymbol] || prices[selectedSymbol]}
-                                            capCategory={activeWatchlistCap}
-                                            onDataLoaded={handleFundamentalsLoaded}
-                                        />
-                                    </div>
-
-                                    {/* Right Column: Analytics Controls & Quick Actions */}
-                                    <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0, width: "100%", boxSizing: "border-box" }}>
-
-                                        {/* WSS Live Stream Card */}
-                                        <div style={{
-                                            background: "var(--bg-tertiary)",
-                                            border: "1px solid var(--border-color)",
-                                            borderRadius: 12, padding: "18px",
-                                            display: "flex", flexDirection: "column", gap: 12,
-                                        }}>
-                                            <div style={{ fontSize: "0.72rem", fontWeight: 700, textTransform: "uppercase", color: "var(--text-muted)" }}>
-                                                ⚡ Live Tick Streaming
-                                            </div>
-
-                                            {(() => {
-                                                const key = selectedInstrument ? normalizeKey(selectedInstrument) : selectedSymbol;
-                                                const isRunning = !!activeSubscriptions[key];
-                                                return (
-                                                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                                                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                                                            <span style={{ fontSize: "0.82rem", fontWeight: 600 }}>Stream Status:</span>
-                                                            <span style={{
-                                                                fontSize: "0.74rem", fontWeight: 700, fontFamily: "var(--font-mono)",
-                                                                color: isRunning ? "var(--accent-up)" : "var(--text-muted)",
-                                                                background: isRunning ? "var(--glow-green)" : "var(--bg-secondary)",
-                                                                border: `1px solid ${isRunning ? "rgba(0,230,118,0.3)" : "var(--border-color)"}`,
-                                                                borderRadius: 4, padding: "2px 8px"
-                                                            }}>
-                                                                {isRunning ? "● STREAMING LIVE" : "○ PAUSED"}
-                                                            </span>
-                                                        </div>
-
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => subscribeToStock(selectedInstrument || { symbol: selectedSymbol, instrument_key: selectedSymbol })}
-                                                            style={{
-                                                                width: "100%", padding: "10px", borderRadius: 8,
-                                                                border: isRunning ? "1px solid rgba(255,82,82,0.4)" : "1px solid rgba(0,230,118,0.4)",
-                                                                background: isRunning ? "var(--glow-red)" : "var(--glow-green)",
-                                                                color: isRunning ? "var(--accent-down)" : "var(--accent-up)",
-                                                                fontWeight: 700, fontSize: "0.8rem", cursor: "pointer",
-                                                                transition: "all 0.15s ease",
-                                                            }}
-                                                        >
-                                                            {isRunning ? "■ Pause WSS Live Stream" : "▶ Start WSS Live Stream"}
-                                                        </button>
-                                                    </div>
-                                                );
-                                            })()}
-                                        </div>
-
-                                        {/* Intraday Margin (MIS) & Position Sizing Calculator Card */}
-                                        {(() => {
-                                            const cleanSym = String(selectedSymbol || "").split("|").pop().replace(/^(NSE_EQ|NSE_INDEX|BSE_EQ|BSE_INDEX)/, "").replace(/[^A-Z0-9]/g, "");
-                                            const p = prices[selectedInstrument ? normalizeKey(selectedInstrument) : selectedSymbol] || prices[selectedSymbol] || prices[cleanSym] || {};
-                                            const currentLtp = typeof p.ltp === "number" ? p.ltp : fetchedLtpMap[cleanSym];
-                                            return (
-                                                <IntradayMarginCalculator
-                                                    symbol={selectedSymbol}
-                                                    ltp={currentLtp}
-                                                    instrument={selectedInstrument}
-                                                />
-                                            );
-                                        })()}
-                                    </div>
-                                </div>
-                            ) : (
-                                <div style={{
-                                    padding: 60, textAlign: "center", color: "var(--text-muted)",
-                                    border: "1px dashed var(--border-subtle)", borderRadius: 12,
-                                    display: "flex", flexDirection: "column", alignItems: "center", gap: 10
-                                }}>
-                                    <div style={{ fontSize: "2rem" }}>🎯</div>
-                                    <div style={{ fontSize: "0.95rem", fontWeight: 600, color: "var(--text-primary)" }}>
-                                        No Stock Selected
-                                    </div>
-                                    <div style={{ fontSize: "0.8rem", maxWidth: 360 }}>
-                                        Click any stock card from your Watchlist or Working Stream List above to view live Screener.in fundamentals and ratios.
-                                    </div>
-                                </div>
-                            )}
-                        </Panel>
-                    </div>
-                )}
-            </div>
+            <DashboardWorkspace
+                user={user} greeting={greeting} prices={prices} indexData={indexData}
+                isConnected={isConnected} connectWebSocket={connectWebSocket}
+                selectedInstruments={selectedInstruments} watchlistsByCap={watchlistsByCap}
+                watchlist={watchlist} activeWatchlistCap={activeWatchlistCap}
+                setActiveWatchlistCap={setActiveWatchlistCap} activeSubscriptions={activeSubscriptions}
+                selectedInstrument={selectedInstrument} onSelect={selectStock}
+                toggleWatchlist={toggleWatchlist} subscribeToStock={subscribeToStock}
+                subscribeList={subscribeList} pauseAllStreams={pauseAllStreams}
+                pendingSubscription={pendingSubscription} onRemove={removeStock}
+                onOpenTools={handleOpenToolsForSymbol} onProfile={() => setProfileOpen(true)}
+                onFundamentalsLoaded={handleFundamentalsLoaded} fetchedLtpMap={fetchedLtpMap}
+                marketSummary={marketSummary}
+                searchSlot={<SearchBar search={search} setSearch={setSearch} showResults={showResults}
+                    setShowResults={setShowResults} debouncedSearch={debouncedSearch}
+                    instruments={instruments} watchlist={watchlist}
+                    activeWatchlistCapLabel={activeWatchlistLabel} toggleWatchlist={toggleWatchlist}
+                    setSelectedSymbol={setSelectedSymbol} setSelectedInstrument={setSelectedInstrument}
+                    setSelectedInstruments={setSelectedInstruments}
+                    getLtpForInstrument={getLtpForInstrument} prices={prices} />}
+            />
 
             {/* Profile Drawer */}
             <ProfileDrawer

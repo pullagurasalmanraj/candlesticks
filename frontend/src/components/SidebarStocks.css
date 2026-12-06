@@ -1,0 +1,26 @@
+.sidebar-stocks { padding: 13px 9px 11px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-elevated); margin: 0 2px; }
+.sidebar-stocks-heading { display: flex; justify-content: space-between; align-items: center; padding: 0 3px 10px; }
+.sidebar-stocks-heading > span { color: var(--text-muted); font-size: .62rem; font-weight: 700; letter-spacing: .1em; }
+.sidebar-stocks-heading button { display: grid; place-items: center; padding: 4px; border: 1px solid var(--border-color); border-radius: 6px; color: var(--accent-blue); background: var(--bg-secondary); cursor: pointer; }
+.sidebar-stocks-tabs { display: flex; gap: 2px; padding: 3px; border-radius: 7px; background: var(--bg-tertiary); }
+.sidebar-stocks-tabs button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 4px; border: 0; padding: 7px 3px; border-radius: 5px; background: transparent; color: var(--text-muted); font-size: .64rem; cursor: pointer; }
+.sidebar-stocks-tabs button[aria-pressed="true"] { background: var(--bg-secondary); color: var(--accent-blue); box-shadow: var(--shadow-card); }
+.sidebar-stocks-tabs button > span { opacity: .7; font-size: .59rem; }
+.sidebar-stocks-list { max-height: 260px; overflow-y: auto; padding-top: 8px; }
+.sidebar-stock { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; padding: 10px 6px; border: 1px solid transparent; border-bottom-color: var(--border-subtle); border-radius: 6px; background: transparent; text-align: left; color: var(--text-primary); cursor: pointer; }
+.sidebar-stock:hover { background: var(--bg-hover); }
+.sidebar-stock[aria-pressed="true"] { background: var(--accent-blue-muted); border-color: var(--border-color); }
+.sidebar-stock-identity { min-width: 0; }
+.sidebar-stock-identity strong { display: block; font-size: .74rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-stock-identity small { display: flex; align-items: center; gap: 4px; margin-top: 4px; color: var(--text-muted); font-size: .59rem; }
+.sidebar-stock-quote { flex-shrink: 0; text-align: right; }
+.sidebar-stock-quote strong { font-size: .7rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sidebar-stock-quote small { display: block; margin-top: 4px; font-size: .59rem; color: var(--text-muted); }
+.sidebar-stock-quote .is-up { color: var(--accent-up); }
+.sidebar-stock-quote .is-down { color: var(--accent-down); }
+.sidebar-stocks i { width: 4px; height: 4px; border-radius: 50%; background: var(--text-muted); display: inline-block; flex-shrink: 0; }
+.sidebar-stocks i.is-subscribed { background: var(--accent-up); }
+.sidebar-stocks-empty { padding: 16px 5px; color: var(--text-muted); }
+.sidebar-stocks-empty p { margin: 0 0 10px; font-size: .7rem; line-height: 1.6; }
+.sidebar-stocks-empty button { display: inline-flex; align-items: center; gap: 5px; font-size: .7rem; padding: 0; border: 0; color: var(--accent-blue); background: transparent; cursor: pointer; }
+.sidebar-stocks-status { display: flex; align-items: center; gap: 5px; padding: 11px 4px 0; color: var(--text-muted); font-size: .58rem; }

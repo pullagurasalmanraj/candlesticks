@@ -1,5 +1,17 @@
 # React + Vite
 
+## Dashboard tests and coverage
+
+Run `npm ci` followed by `npm test` for the component and integration tests.
+Run `npm run test:coverage` to also write `coverage/lcov.info` and
+`coverage/coverage-summary.json`. LCOV source paths are relative to the repository
+root so the report can be downloaded and imported by the SonarQube agent.
+
+Azure Pipelines generates and publishes this report whenever SonarQube runs,
+including scans triggered by changes outside the frontend. Tests and generated
+coverage reports are classified separately from application sources. The existing
+SonarQube Quality Gate continues to enforce coverage on new code.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

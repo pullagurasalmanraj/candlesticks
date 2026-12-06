@@ -1,4 +1,4 @@
-import React, { memo, useRef, useEffect } from "react";
+import React, { memo, useRef, useEffect, useState, useId } from "react";
 import { Search } from "lucide-react";
 import StockLogo from "./StockLogo";
 
@@ -41,6 +41,19 @@ const SearchBar = memo(function SearchBar({
 }) {
     const inputRef = useRef(null);
     const containerRef = useRef(null);
+    const [activeResult, setActiveResult] = useState(0);
+    const resultsId = useId();
+    const selectInstrument = (inst) => {
+        const sym = (inst.symbol || "").toUpperCase().trim();
+        const exchange = inst.exchange?.toUpperCase() || "";
+        const enriched = { ...inst, symbol: sym, exchange };
+        setSelectedSymbol(sym);
+        setSelectedInstrument(enriched);
+        setSelectedInstruments(prev => prev.some(p => p.instrument_key === inst.instrument_key) ? prev : [...prev, enriched]);
+        setShowResults(false);
+        setSearch("");
+    };
+    useEffect(() => { setActiveResult(0); }, [instruments]);
 
     useEffect(() => {
         const handleKeyDown = (e) => {
@@ -103,11 +116,18 @@ const SearchBar = memo(function SearchBar({
                     <Search size={16} />
                 </span>
                 <input
+                    aria-label="Search instruments"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded={!!(showResults && debouncedSearch)}
+                    aria-controls={resultsId}
+                    aria-activedescendant={showResults && instruments[activeResult] ? `${resultsId}-${activeResult}` : undefined}
                     ref={inputRef}
                     value={search}
                     onChange={(e) => {
                         const val = e.target.value;
                         setSearch(val);
+                        setActiveResult(0);
                         setShowResults(val.trim().length > 0);
                         if (!val.trim() && setDebouncedSearch) setDebouncedSearch("");
                     }}
@@ -115,6 +135,19 @@ const SearchBar = memo(function SearchBar({
                         if (search.trim().length > 0) setShowResults(true);
                     }}
                     placeholder="Search by symbol or name (e.g. TCS, INFY, RELIANCE)…"
+                    onKeyDown={event => {
+                        if (event.key === "Escape") { setShowResults(false); return; }
+                        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                            event.preventDefault();
+                            setShowResults(true);
+                            const count = Math.min(instruments.length, 80);
+                            if (count) setActiveResult(prev => (prev + (event.key === "ArrowDown" ? 1 : -1) + count) % count);
+                        }
+                        if (event.key === "Enter" && showResults && instruments[activeResult]) {
+                            event.preventDefault();
+                            selectInstrument(instruments[activeResult]);
+                        }
+                    }}
                     style={inputStyle}
                     onFocus={e  => {
                         setShowResults(search.trim().length > 0);
@@ -156,6 +189,7 @@ const SearchBar = memo(function SearchBar({
                 {/* Reset button */}
                 {search && (
                     <button
+                        aria-label="Clear instrument search"
                         onClick={() => {
                             setSearch("");
                             setShowResults(false);
@@ -198,7 +232,7 @@ const SearchBar = memo(function SearchBar({
 
             {/* Dropdown results */}
             {showResults && debouncedSearch && (
-                <ul style={{
+                <ul id={resultsId} role="listbox" aria-label="Instrument results" style={{
                     position:     "absolute",
                     top:          "calc(100% + 6px)",
                     left:         0,
@@ -225,7 +259,7 @@ const SearchBar = memo(function SearchBar({
                             No instruments found.
                         </li>
                     ) : (
-                        instruments.slice(0, 80).map((inst) => {
+                        instruments.slice(0, 80).map((inst, resultIndex) => {
                             const sym      = (inst.symbol || "").toUpperCase().trim();
                             const ltp      = getLtpForInstrument(inst, prices);
                             const inWatch  = watchlist.some((w) => w.symbol === sym);
@@ -234,6 +268,16 @@ const SearchBar = memo(function SearchBar({
 
                             return (
                                 <li
+                                    id={`${resultsId}-${resultIndex}`}
+                                    role="option"
+                                    aria-selected={activeResult === resultIndex}
+                                    tabIndex={0}
+                                    onKeyDown={event => {
+                                        if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                                            event.preventDefault();
+                                            selectInstrument(inst);
+                                        }
+                                    }}
                                     key={`${sym}-${inst.instrument_key}`}
                                     style={{
                                         display:        "flex",
@@ -246,19 +290,7 @@ const SearchBar = memo(function SearchBar({
                                     }}
                                     onMouseEnter={e => e.currentTarget.style.background = "var(--bg-tertiary)"}
                                     onMouseLeave={e => e.currentTarget.style.background = "transparent"}
-                                    onClick={() => {
-                                        const exchange = inst.exchange?.toUpperCase() || "";
-                                        setSelectedSymbol(sym);
-                                        const enriched = { ...inst, symbol: sym, exchange };
-                                        setSelectedInstrument(enriched);
-                                        setSelectedInstruments((prev) => {
-                                            const exists = prev.some(
-                                                (p) => p.symbol === sym && p.exchange === exchange
-                                            );
-                                            return exists ? prev : [...prev, enriched];
-                                        });
-                                        setShowResults(false);
-                                    }}
+                                    onClick={() => selectInstrument(inst)}
                                 >
                                     {/* Left — logo + symbol info */}
                                     <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>

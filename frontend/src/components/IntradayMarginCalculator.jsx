@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useTheme } from "../context/ThemeContext";
+import "./IntradayMarginCalculator.css";
 
 export default function IntradayMarginCalculator({ symbol, ltp, instrument, initialMarginData }) {
     const { theme } = useTheme();
@@ -57,7 +58,7 @@ export default function IntradayMarginCalculator({ symbol, ltp, instrument, init
     const capitalPresets = [5000, 10000, 25000, 50000, 100000, 250000];
 
     return (
-        <div style={{
+        <div className="margin-calculator" style={{
             background: "var(--bg-tertiary)",
             border: "1px solid var(--border-color)",
             borderRadius: 14,
@@ -72,7 +73,7 @@ export default function IntradayMarginCalculator({ symbol, ltp, instrument, init
             boxShadow: "0 4px 16px rgba(0,0,0,0.12)",
         }}>
             {/* Header: Title + Leverage Badge */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--border-color)", paddingBottom: 12 }}>
+            <div className="margin-calculator-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12, borderBottom: "1px solid var(--border-color)", paddingBottom: 12 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <div style={{
                         width: 32, height: 32, borderRadius: 8,
@@ -107,7 +108,7 @@ export default function IntradayMarginCalculator({ symbol, ltp, instrument, init
             </div>
 
             {/* Price Comparison Cards: CNC vs MIS */}
-            <div style={{
+            <div className="margin-calculator-pair" style={{
                 display: "grid",
                 gridTemplateColumns: "1fr 1fr",
                 gap: 10,
@@ -166,7 +167,7 @@ export default function IntradayMarginCalculator({ symbol, ltp, instrument, init
                 flexDirection: "column",
                 gap: 10,
             }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
                     <label style={{ fontSize: "0.74rem", fontWeight: 700, color: "var(--text-primary)" }}>
                         💰 Your Intraday Trade Capital:
                     </label>
@@ -223,7 +224,7 @@ export default function IntradayMarginCalculator({ symbol, ltp, instrument, init
             </div>
 
             {/* Real-time Position Sizing Results */}
-            <div style={{
+            <div className="margin-calculator-pair" style={{
                 display: "grid",
                 gridTemplateColumns: "1fr 1fr",
                 gap: 8,
@@ -274,7 +275,7 @@ export default function IntradayMarginCalculator({ symbol, ltp, instrument, init
                     </span>
                 </div>
 
-                <div style={{
+                <div className="margin-calculator-outcomes" style={{
                     display: "grid",
                     gridTemplateColumns: "repeat(3, 1fr)",
                     gap: 6,
@@ -308,9 +309,11 @@ export default function IntradayMarginCalculator({ symbol, ltp, instrument, init
 
             {/* Exchange Order Specs Strip */}
             {marginInfo && (
-                <div style={{
+                <div className="margin-calculator-specs" style={{
                     display: "flex",
                     justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: "8px 16px",
                     fontSize: "0.65rem",
                     color: "var(--text-muted)",
                     fontFamily: "var(--font-mono)",

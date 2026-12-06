@@ -1,0 +1,11 @@
+.margin-calculator { min-width: 0; }
+.dw-sizing-view .margin-calculator { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px !important; gap: 12px !important; }
+.margin-calculator-header, .margin-calculator-specs { grid-column: 1 / -1; }
+.margin-calculator-pair > div, .margin-calculator-outcomes > div { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 1150px) {
+    .dw-sizing-view .margin-calculator { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+    .margin-calculator-pair { grid-template-columns: minmax(0, 1fr) !important; gap: 14px !important; }
+    .margin-calculator-outcomes { grid-template-columns: minmax(0, 1fr) !important; gap: 10px !important; }
+}

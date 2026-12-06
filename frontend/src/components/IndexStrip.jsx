@@ -151,7 +151,7 @@ export default function IndexStrip({ prices, indexData }) {
                                 {idx.name}
                             </span>
                             
-                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            {typeof ltp === "number" ? <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                                 <span
                                     style={{
                                         fontFamily: "var(--font-mono)",
@@ -162,7 +162,7 @@ export default function IndexStrip({ prices, indexData }) {
                                     {up ? "▲" : "▼"} {Math.abs(change).toFixed(2)}
                                 </span>
                                 <ChangeBadge pct={pct || 0} up={up} />
-                            </div>
+                            </div> : <span style={{ color: "var(--text-muted)", fontSize: "0.65rem" }}>Awaiting quote</span>}
                         </div>
                     </div>
                 );
